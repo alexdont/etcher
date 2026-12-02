@@ -4,6 +4,17 @@ All notable changes to **Etcher** are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.29.4] — 2026-12-02
+
+### Changed
+
+- **The Fresco requirement is open to the end of 0.x** (`>= 0.17.0 and
+  < 1.0.0`, with the older lines still named). Until now every Fresco minor
+  needed a release of Etcher that named it before a host could install it.
+  Fresco keeps its 0.x releases additive, so a new one now reaches a host
+  through `mix deps.update fresco` alone; a breaking Fresco would be 1.0.0,
+  which this does not admit. Nothing else in Etcher changes.
+
 ## [0.29.3] — 2026-11-28
 
 ### Fixed

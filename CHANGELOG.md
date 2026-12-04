@@ -6,6 +6,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.30.0] — 2026-12-04
+
 ### Added
 
 - **A measurement's value takes the middle of its line** when slid to

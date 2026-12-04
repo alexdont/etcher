@@ -55,6 +55,8 @@ for (const k of ["rectangle", "circle", "text", "callout", "marker"]) {
 
 const board = {
   _labelRidesShaft: ridesShaft,
+  _labelPlace: () => "on",
+  _dimClampT: (s, g, t) => t,
   _textDefaultBoxImagePx: () => 10,
   _textDefaultBoxInkPx: () => 10,
   _arrowPath: arrowPath,

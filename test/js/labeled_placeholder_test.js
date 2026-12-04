@@ -61,6 +61,7 @@ function ctx(draft) {
     _textDefaultBoxImagePx: () => 16,
     _textDefaultBoxInkPx: () => 16,
     _isClickGesture: isClickGesture, _syncDraftHandles() {},
+    _dimPointMagnet: (s, pt) => pt, _syncDimMagnetDot() {}, _dimDraftChain() {}, _dimRowMagnet: (ds, a, p) => p,
     _clickPlaceSizeImagePx: clickPlaceSize,
     _calloutDefaultBox: calloutDefaultBox,
     _calloutBoxAt: extract("_calloutBoxAt"),

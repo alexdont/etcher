@@ -1410,74 +1410,9 @@
 
   var stylesInjected = false;
 
-  // The SVG filters the selection CSS references. Filled shapes can't use
-  // the stacked drop-shadow outline: a drop-shadow paints BEHIND the
-  // element, and a semi-transparent fill lets it show through — selecting
-  // a red shape visibly tinted its body toward blue. These filters build
-  // the ring from the silhouette instead: saturate the alpha (so a
-  // translucent fill counts as solid body), dilate it, subtract the
-  // original — leaving a band strictly OUTSIDE the shape — and flood that
-  // band blue under the untouched source. The interior never changes.
-  //
-  // They live in one hidden svg on <body>, never torn down: `filter:
-  // url(#id)` resolves document-wide, and an id that disappears (an
-  // overlay's own <defs> being removed with its page) doesn't degrade
-  // gracefully — Chrome stops rendering the element entirely.
-  function ensureSelectionFilters() {
-    if (typeof document === "undefined") return;
-    if (document.getElementById("etcher-selection-filters")) return;
-
-    function outlineFilter(id, radius, opacity) {
-      // The region must reach past the bbox: getBBox excludes stroke, so
-      // the stroke's overhang plus the dilate radius live outside it, and
-      // a region that stops at the bbox clips the ring off small shapes.
-      var f = svgEl("filter", {
-        id: id, x: "-60%", y: "-60%", width: "220%", height: "220%"
-      });
-      var solid = svgEl("feComponentTransfer", {
-        in: "SourceAlpha", result: "solid"
-      });
-      solid.appendChild(svgEl("feFuncA", {
-        type: "linear", slope: "255", intercept: "0"
-      }));
-      f.appendChild(solid);
-      f.appendChild(svgEl("feMorphology", {
-        in: "solid", operator: "dilate", radius: String(radius),
-        result: "dilated"
-      }));
-      f.appendChild(svgEl("feComposite", {
-        in: "dilated", in2: "solid", operator: "out", result: "band"
-      }));
-      f.appendChild(svgEl("feFlood", {
-        "flood-color": "#3b82f6", "flood-opacity": String(opacity),
-        result: "blue"
-      }));
-      f.appendChild(svgEl("feComposite", {
-        in: "blue", in2: "band", operator: "in", result: "ring"
-      }));
-      var merge = svgEl("feMerge");
-      merge.appendChild(svgEl("feMergeNode", { in: "ring" }));
-      merge.appendChild(svgEl("feMergeNode", { in: "SourceGraphic" }));
-      f.appendChild(merge);
-      return f;
-    }
-
-    var holder = svgEl("svg", { id: "etcher-selection-filters", "aria-hidden": "true" });
-    holder.style.position = "absolute";
-    holder.style.width = "0";
-    holder.style.height = "0";
-    holder.style.overflow = "hidden";
-    var defs = svgEl("defs");
-    defs.appendChild(outlineFilter("etcher-selection-outline", 1.6, 1));
-    defs.appendChild(outlineFilter("etcher-hover-outline", 1.4, 0.55));
-    holder.appendChild(defs);
-    document.body.appendChild(holder);
-  }
-
   function injectStyles() {
     if (stylesInjected) return;
     stylesInjected = true;
-    ensureSelectionFilters();
 
     var css = [
       // Every chrome surface paints on its own near-black background, in
@@ -2630,6 +2565,13 @@
       "  fill: none;",
       "  stroke-linecap: round; stroke-linejoin: round;",
       "}",
+      // Open paths (a many-cornered line from the line tool, a freehand
+      // stroke) end and turn round too, like a line, an arrow and a marker
+      // stroke: one pen for everything drawn as a stroke. `Etcher.Raster`
+      // already bakes them this way.
+      "path.etcher-shape, polyline.etcher-shape {",
+      "  stroke-linecap: round; stroke-linejoin: round;",
+      "}",
       // Discussion-count bubble (`metadata.badge`). Blue like the selection
       // language so it reads as chrome, not as part of the drawing; never
       // interactive — the shape underneath owns hover and click.
@@ -2698,6 +2640,10 @@
       // The text box's scale dot: filled, so it reads as a different thing
       // from the corner dots it sits beyond.
       ".etcher-overlay svg .etcher-scale-handle { fill: currentColor; cursor: nwse-resize; }",
+      // The blue line that says "this one": along a shape's own lines while
+      // the pointer is over it or it is selected (see `_syncOutlines`).
+      ".etcher-outline, .etcher-outline * { pointer-events: none !important; }",
+      ".etcher-loupe .etcher-outline { display: none !important; }",
       ".etcher-overlay svg .etcher-xf-frame { fill: none; stroke: #3b82f6; stroke-width: 1.25px; pointer-events: none; vector-effect: non-scaling-stroke; }",
       ".etcher-overlay svg .etcher-xf-corner[data-corner='0'], .etcher-overlay svg .etcher-xf-corner[data-corner='2'] { cursor: nwse-resize; }",
       ".etcher-overlay svg .etcher-xf-corner[data-corner='1'], .etcher-overlay svg .etcher-xf-corner[data-corner='3'] { cursor: nesw-resize; }",
@@ -2820,126 +2766,22 @@
       // because `_applyLineParams` writes it as a presentation attribute,
       // which loses to any class rule.)
       //
-      // Selection is now what it is in every canvas tool users compare us
-      // to: a blue outline traced around the vector, built by stacking
-      // offset drop-shadows of the shape's rendered pixels. That follows
-      // the true silhouette — dashes, arrowheads, labels, fills — with no
-      // outline geometry to keep in sync during drags, and it works
-      // unchanged on the `<g>` kinds (arrow / line / callout) whose
-      // children own their paint. Hover is the same idea, softer, so
-      // \"can select\" and \"is selected\" read as one visual language.
-      ".etcher-shape.is-hovered {",
-      "  filter: drop-shadow(0 0 2.5px rgba(59, 130, 246, 0.9));",
-      "}",
-      ".etcher-shape.is-selected,",
-      ".etcher-shape.is-editing,",
-      ".etcher-shape.is-multi-selected {",
-      "  filter: drop-shadow(1.2px 0 0 #3b82f6) drop-shadow(-1.2px 0 0 #3b82f6)",
-      "          drop-shadow(0 1.2px 0 #3b82f6) drop-shadow(0 -1.2px 0 #3b82f6);",
-      "}",
-      // The kinds that can hold a FILL override those with the silhouette
-      // filters (see `ensureSelectionFilters`): a drop-shadow paints behind
-      // the element, and a semi-transparent fill lets it show through, so
-      // selecting a red shape tinted its body toward blue. The silhouette
-      // ring is drawn strictly outside the shape — the outline goes blue,
-      // the fill stays exactly the shape's own color. Matched by element
-      // type since CSS can't ask the shape kind: rect / circle / polygon
-      // are the closed shapes, path / polyline are freehand (`:not` keeps
-      // markers — fill-less by definition — on the cheap drop-shadows).
-      "rect.etcher-shape.is-selected, rect.etcher-shape.is-editing,",
-      "rect.etcher-shape.is-multi-selected,",
-      "circle.etcher-shape.is-selected, circle.etcher-shape.is-editing,",
-      "circle.etcher-shape.is-multi-selected,",
-      "polygon.etcher-shape.is-selected, polygon.etcher-shape.is-editing,",
-      "polygon.etcher-shape.is-multi-selected,",
-      "path.etcher-shape.is-selected:not(.etcher-marker),",
-      "path.etcher-shape.is-editing:not(.etcher-marker),",
-      "path.etcher-shape.is-multi-selected:not(.etcher-marker),",
-      "polyline.etcher-shape.is-selected:not(.etcher-marker),",
-      "polyline.etcher-shape.is-editing:not(.etcher-marker),",
-      "polyline.etcher-shape.is-multi-selected:not(.etcher-marker) {",
-      "  filter: url(#etcher-selection-outline);",
-      "}",
-      "rect.etcher-shape.is-hovered, circle.etcher-shape.is-hovered,",
-      "polygon.etcher-shape.is-hovered,",
-      "path.etcher-shape.is-hovered:not(.etcher-marker),",
-      "polyline.etcher-shape.is-hovered:not(.etcher-marker) {",
-      "  filter: url(#etcher-hover-outline);",
-      "}",
+      // No outline or glow either, on hover or on selection. A selected
+      // shape is told by its handles and its name tag, a group by its frame;
+      // those say it without touching the drawing. The blue outline that
+      // used to be here was built from filters on the shape's own pixels,
+      // and on a translucent shape it did not stay outside it: a line at 25%
+      // opacity went blue when clicked, the colour being judged against a
+      // tint that was not part of it.
       ".etcher-shape.is-editing { cursor: grab; }",
       ".etcher-shape.is-editing.is-moving { cursor: grabbing; }",
-      // Images opt out of every one of those. `stroke` and `fill` don't
-      // paint on an `<image>` at all, and the drop-shadow is drawn outside
-      // the element's box — which `clip-path` (the rounded corners) then
-      // clips straight back off, since clipping happens after filtering.
-      // So the whole rule was invisible on an image, and a filter fighting a
-      // clip-path on one element is a rendering path best not relied on.
-      // `_renderShape` draws them a real ring instead.
-      "image.etcher-shape.is-multi-selected,",
-      "image.etcher-shape.is-selected,",
-      "image.etcher-shape.is-editing,",
-      "image.etcher-shape.is-hovered {",
-      "  filter: none;",
-      "}",
-      // A hatch fill is PAINTED PIXELS, and the outline filter rings every
-      // one of them — so selecting a hatched shape drew a blue ring around
-      // each diagonal stripe inside it. Dozens of rings where one was meant:
-      // noise, not selection. Hatched shapes opt out here and get a traced
-      // perimeter instead (`_syncHatchOutline`), which is the outline the
-      // filter was standing in for all along.
-      ".etcher-shape.etcher-hatched.is-multi-selected,",
-      ".etcher-shape.etcher-hatched.is-selected,",
-      ".etcher-shape.etcher-hatched.is-editing,",
-      ".etcher-shape.etcher-hatched.is-hovered {",
-      "  filter: none;",
-      "}",
-      // The traced perimeter itself: the shape's own geometry, stroked, sat
-      // behind the shape so its own stroke covers the middle of the band and
-      // what shows is an edge on either side — the same read as the filter's
-      // ring. Never a hit target; the shape it copies owns that.
-      ".etcher-hatch-outline {",
+      // The rings that stood in for that outline where a filter could not
+      // be used (around an image, around a hatched shape) are not shown
+      // either. They are still built and kept in step, so nothing that
+      // looks them up finds them missing.
+      ".etcher-image-ring, .etcher-hatch-outline {",
+      "  display: none;",
       "  pointer-events: none;",
-      "}",
-      // Text (and callout text boxes) opt out of the outline filter too —
-      // they already show selection via the solid blue bbox stroke above,
-      // and outlining every glyph reads as bolding the type, not as
-      // selecting it.
-      ".etcher-shape.etcher-text.is-multi-selected,",
-      ".etcher-shape.etcher-text.is-selected,",
-      ".etcher-shape.etcher-text.is-editing,",
-      ".etcher-shape.etcher-text.is-hovered {",
-      "  filter: none;",
-      "}",
-      // ...but a callout's POINTING parts — leader, underline, anchor dot —
-      // are shafts, and a selected callout whose line stays plain looks
-      // half-selected next to its blue box. The filter goes on the
-      // children, not the <g>: SVG filters apply per element, so the
-      // line/circle children take the outline while the glyphs (the reason
-      // for the opt-out above) stay clean.
-      ".etcher-shape.etcher-callout.is-selected line,",
-      ".etcher-shape.etcher-callout.is-editing line,",
-      ".etcher-shape.etcher-callout.is-multi-selected line,",
-      ".etcher-shape.etcher-callout.is-selected circle,",
-      ".etcher-shape.etcher-callout.is-editing circle,",
-      ".etcher-shape.etcher-callout.is-multi-selected circle {",
-      "  filter: drop-shadow(1.2px 0 0 #3b82f6) drop-shadow(-1.2px 0 0 #3b82f6)",
-      "          drop-shadow(0 1.2px 0 #3b82f6) drop-shadow(0 -1.2px 0 #3b82f6);",
-      "}",
-      ".etcher-shape.etcher-callout.is-hovered line,",
-      ".etcher-shape.etcher-callout.is-hovered circle {",
-      "  filter: drop-shadow(0 0 2.5px rgba(59, 130, 246, 0.9));",
-      "}",
-      // The ring image shapes get instead: a stroked rect tracking the
-      // image's box and corner radius, drawn as a sibling so nothing
-      // clips it. Blue like every other selected shape — hover is the
-      // same ring, thinner and translucent, matching the soft hover glow
-      // on vector shapes.
-      ".etcher-image-ring {",
-      "  fill: none; stroke: #3b82f6; stroke-width: 2.5;",
-      "  pointer-events: none;",
-      "}",
-      ".etcher-image-ring[data-state=\"hovered\"] {",
-      "  stroke: rgba(59, 130, 246, 0.65); stroke-width: 2;",
       "}",
       ".etcher-shape.is-multi-selected.is-moving { cursor: grabbing; }",
       // Snap guides — the cyan lines shown while a dragged shape's edge or
@@ -2959,25 +2801,20 @@
       "  border-radius: 1px;",
       "}",
       // One box around everything the release would take, drawn while the
-      // marquee is still open. The shapes themselves light up in the normal
-      // selection blue, but a blue outline on a blue shape over a blue
-      // photograph is exactly where an outline gets lost — so the hull is
-      // white-dashed between two dark hairlines, which has contrast against
-      // anything underneath it, and its job is to be readable at a glance
-      // rather than to trace any one shape.
+      // marquee is still open: the same blue line as the frame the release
+      // puts around them, so it reads as that frame arriving early. (It was
+      // white-dashed between two dark hairlines, a different thing from
+      // every other selection mark on the board.)
       ".etcher-marquee-hull {",
       "  position: absolute; pointer-events: none; z-index: 12;",
-      "  border: 1.5px dashed #fff;",
-      "  border-radius: 2px;",
-      "  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55),",
-      "              inset 0 0 0 1px rgba(0, 0, 0, 0.55);",
+      "  border: 1.25px solid #3b82f6;",
       "}",
       ".etcher-handle {",
       // Stroke + interactive fills bind to `currentColor` so a handle
       // inherits the shape's painted color (set via `style.color`
       // when the handle is created). Defaults to the inherited
       // element color (blue) when no custom color is picked.
-      "  fill: #fff; stroke: currentColor; stroke-width: 2;",
+      "  fill: #fff; stroke: currentColor; stroke-width: 1.5;",
       "  pointer-events: auto; cursor: grab;",
       // `transform-box: fill-box` anchors `transform-origin` to the
       // element's own box rather than the SVG viewport, so `scale()`
@@ -2988,29 +2825,39 @@
       "  transform-box: fill-box; transform-origin: center;",
       "  transition: transform 80ms ease, stroke-width 80ms ease, fill 80ms ease, fill-opacity 80ms ease;",
       "}",
-      ".etcher-handle:hover {",
-      "  transform: scale(1.6); stroke-width: 3;",
-      "  fill: currentColor; fill-opacity: 0.35;",
+      // On the dot, or anywhere in the invisible zone around it (the
+      // `.etcher-grab` disc sits just before its dot): the dot grows to the
+      // size it used to be at rest and then some.
+      ".etcher-handle:hover, .etcher-grab:hover + .etcher-handle {",
+      "  transform: scale(2.2); stroke-width: 2;",
       "}",
       ".etcher-handle.is-dragging {",
-      "  cursor: grabbing; transform: scale(1.8); stroke-width: 3;",
-      "  fill: currentColor; fill-opacity: 0.55;",
+      "  cursor: grabbing; transform: scale(2.4); stroke-width: 2;",
+      "}",
+      // Under a finger there is no hover to grow the dot, and a 7px dot is
+      // hard to see, let alone aim for: on touch it rests at the size a
+      // mouse grows it to on approach, and swells further while held, so it
+      // shows around the fingertip.
+      "@media (pointer: coarse) {",
+      "  .etcher-handle { transform: scale(1.9); }",
+      "  .etcher-handle:hover, .etcher-grab:hover + .etcher-handle { transform: scale(1.9); }",
+      "  .etcher-handle.is-dragging { transform: scale(3.2); }",
       "}",
       // Vertex selected (click without drag). Highlights the vertex so
       // the user can see which point Backspace / Delete will remove.
       // Red outline reads as \"about to delete\" without making the
       // dot disappear on the canvas.
       ".etcher-handle.is-selected {",
-      "  stroke: #dc2626; stroke-width: 3;",
+      "  stroke: #dc2626; stroke-width: 2;",
       "  fill: #dc2626; fill-opacity: 0.45;",
-      "  transform: scale(1.6);",
+      "  transform: scale(2.2);",
       "}",
       // While drafting a polygon the first vertex doubles as the close
       // button — highlight it when the cursor is near so the user knows
       // a click there finishes the shape. Same look as `:hover` for
       // consistency.
       ".etcher-handle.is-close-target {",
-      "  transform: scale(1.6); stroke-width: 3;",
+      "  transform: scale(2.2); stroke-width: 2;",
       "  fill: currentColor; fill-opacity: 0.4;",
       "}",
       // Freehand pen editor: thin tether from each anchor to its bezier
@@ -3029,7 +2876,10 @@
       "}",
       ".etcher-bezier-handle:hover { transform: scale(1.5); }",
       ".etcher-bezier-handle.is-dragging { cursor: grabbing; transform: scale(1.7); }",
-      ".etcher-anchor-handle.is-corner { fill: currentColor; fill-opacity: 0.5; }",
+      // A corner anchor used to be shaded to tell it from a smooth one; the
+      // dots are white now, all of them, and the curve handles a smooth
+      // anchor shows when picked say which is which.
+
       // Audio card. Painted from `currentColor` like every other shape, so
       // it picks up the colour picker and the selected/hover states without
       // any special casing.
@@ -3583,6 +3433,10 @@
   // 50px across merge into one, and then no corner can be picked at all.
   // Recomputed as they move, so zooming out tightens them rather than
   // letting them swallow each other.
+  // The dot itself, at rest. Small on purpose: it marks a point without
+  // covering what is under it, and the stylesheet grows it under the
+  // pointer (and, on touch, anywhere inside its grab zone).
+  var HANDLE_R = 3.5;
   var HANDLE_GRAB_RADIUS = 22;
   var HANDLE_GRAB_RADIUS_MIN = 8;
 
@@ -3924,6 +3778,16 @@
   // line's own half-width) is settled; how much of it reads as neat is
   // not. See `_syncShaftLabelGap`.
   var SHAFT_LABEL_GAP_SCALE = 0.25;
+  // How near its measured points, in screen px, a dragged dimension line
+  // drops back onto them (see `_dragShaftLabel`).
+  var DIM_STANDOFF_SNAP_PX = 14;
+  // How near, in screen px, a dragged dimension line or measured point
+  // comes to another measurement's before it is pulled into line with it
+  // (see `_dimLineMagnet`, `_dimPointMagnet`).
+  var DIM_MAGNET_PX = 10;
+  // How far, in screen px at the default line weight, a dimension's
+  // extension lines run on past its line.
+  var DIM_EXT_OVERSHOOT_PX = 6;
 
   var TOOL_DEFS = {
     rectangle: { icon: ICONS.rectangle, title: "Rectangle" },
@@ -5083,6 +4947,7 @@
 
     destroyed: function() {
       this._loupeEnd();
+      if (this._outlineObserver) { this._outlineObserver.disconnect(); this._outlineObserver = null; }
       this._unwireLaser();
       this._closeActionMenu();
       if (this.actionBar && this.actionBar.parentNode) {
@@ -5955,6 +5820,13 @@
           return;
         }
 
+        // Enter ends a pen line where it stands.
+        if (e.key === "Enter" && self._penActive()) {
+          e.preventDefault();
+          self._penFinish();
+          return;
+        }
+
         // Enter takes a reading while the laser measure is armed — for when
         // the meter's own button is out of reach.
         if (e.key === "Enter" && self.activeTool === "measure" && Laser.state() === "on" &&
@@ -6112,6 +5984,7 @@
       self.svg = svg;
 
       container.appendChild(wrapper);
+      self._wireOutlines(container);
 
       // Tooltip — sibling of the SVG, positioned in container-px so it
       // doesn't move with the image (it follows the cursor's shape, but
@@ -6650,6 +6523,14 @@
       self._contextMenuWired = true;
       self.handle.container.addEventListener("contextmenu", function(e) {
         if (!self.annotationMode) return;
+        // A right click while a pen line is being drawn ends the line, and
+        // opens no menu.
+        if (self._penActive()) {
+          e.preventDefault();
+          e.stopPropagation();
+          self._penFinish();
+          return;
+        }
         var t = e.target;
         if (t && t.closest) {
           if (t.closest("input, textarea, [contenteditable='true'], [contenteditable='']")) return;
@@ -7670,7 +7551,13 @@
 
     _applyPanelPref: function(mode) {
       if (mode !== "compact" && mode !== "hidden") mode = "full";
-      if (this._openChip) this._closeChipPop();
+      // A pop-up is laid out for the size it opened in, so it closes when
+      // the size changes — and only then. Every saved preference comes
+      // through here (`_setPref` re-applies them all), including the tool's
+      // style that a slider remembers on each step: closing on those took
+      // the opacity slider out of the hand at the first move of it.
+      var sizeNow = this.stylePanel ? this.stylePanel.getAttribute("data-size") || "full" : mode;
+      if (this._openChip && sizeNow !== mode) this._closeChipPop();
       if (this.stylePanel) this.stylePanel.setAttribute("data-size", mode);
       // What the ⋯ menu carries follows the panel's size.
       if (this.actionBar) this._syncActionBar();
@@ -7920,6 +7807,16 @@
       }
     },
 
+    // Whether there is anything for the style panel to act on: always in
+    // annotation mode, except under the cursor with nothing in focus.
+    _panelWanted: function() {
+      if (!this.annotationMode) return false;
+      if (this.activeTool) return true;
+      return !!((this.selectedShapes && this.selectedShapes.length) ||
+        this.editingShape || this.editingTitleShape ||
+        (this._textEditor && this._textEditor.shape));
+    },
+
     _syncStylePanel: function() {
       if (!this.stylePanel) return;
       // Adopt the params popup if it was built after the panel — unless the
@@ -7947,7 +7844,13 @@
       // `styleless` stays declared on the grabber — it says something true
       // about the tool, and a host reading TOOL_DEFS may want it — but
       // nothing here hides a panel over it any more.
-      var wantsStyle = !!this.annotationMode;
+      //
+      // The cursor is the one exception (2026-12-03): it draws nothing, so
+      // with nothing selected the panel has nothing to act on and stays
+      // away until a shape is clicked. The way back is always in reach —
+      // pick a drawing tool or click a shape — which is what the grabber's
+      // old gate lacked.
+      var wantsStyle = this._panelWanted();
       this.stylePanel.classList.toggle("is-active", wantsStyle);
       // Docked on a roomy container, a popup on a narrow one. Re-evaluated
       // on every sync so a rotation or a resized split view moves it without
@@ -8796,11 +8699,12 @@
           // Presets are a quick way to set the selected slot to a known
           // color — overwrite the active slot in place (same as a hue-
           // ring pick) and persist, rather than spawning a new entry.
-          // Keep the picker open (it only closes on an outside click) so
-          // the user can keep adjusting.
+          // A preset is a finished choice, so the picker closes with it:
+          // left open it sat over the drawing until a click somewhere else.
           var editsPalette = self._pickEditsPalette();
           self._applyPickedColor(s.color);
           if (editsPalette) self._emitColorsChanged();
+          self._closePopup();
         });
         presetRow.appendChild(b);
         return b;
@@ -9133,6 +9037,18 @@
       var bg = this._getPref("label_bg");
       if (typeof bg === "string" && bg) {
         style = Object.assign({}, style || {}, { label_bg: bg });
+      }
+      // A new measurement's value goes where the last one was put. Only
+      // the non-default choices are written, so an untouched board's
+      // payloads stay as they were.
+      if (kind === "dimension") {
+        var mPlace = this._getPref("measure_place");
+        if (mPlace === "above" || mPlace === "below") {
+          style = Object.assign({}, style || {}, { title_place: mPlace });
+        }
+        if (this._getPref("measure_follow") === "line") {
+          style = Object.assign({}, style || {}, { title_follow: "line" });
+        }
       }
       return style;
     },
@@ -9667,6 +9583,8 @@
     // label. The mask id is instance-prefixed for the same reason the
     // hatch patterns are: url(#…) resolves document-wide.
     _syncShaftLabelGap: function(shape, rectEl) {
+      // A label set clear of its line leaves the line whole.
+      if (this._labelPlace(shape) !== "on") { this._clearShaftLabelGap(shape); return; }
       if (!this.svg || !shape || !shape.el || !shape.uuid || !rectEl) return;
       if (!this._defs) {
         this._defs = svgEl("defs");
@@ -9756,6 +9674,512 @@
 
     _labelRidesShaft: function(kind) {
       return kind === "dimension" || kind === "arrow";
+    },
+
+    // Where a riding label sits against its line: "on" it (in a break of
+    // the line, the default), or clear of it, "above" or "below"
+    // (`style.title_place`). Above is the side that is up as you read
+    // along the line, so on a vertical line it is the left.
+    _labelPlace: function(shape) {
+      var v = shape && this._labelRidesShaft(shape.kind) && shape.style && shape.style.title_place;
+      return v === "above" || v === "below" ? v : "on";
+    },
+
+    // How far a measurement's line stands off from what it measures
+    // (`metadata.standoff`, image px; 0 when it lies on its points). The
+    // drafting dimension: the line with its arrows and its value is drawn
+    // clear of the thing, and two extension lines run back to the
+    // measured points. `geometry.a`/`b` are always the ends of the DRAWN
+    // line, so everything that works on the line (the value riding it,
+    // grabbing it, its handles) needs to know nothing about this; the
+    // measured points are those ends stepped back by the standoff, across
+    // the line. Signed: positive stands the line off to the right of a->b.
+    // Parallel to the span it measures, so it is exactly as long.
+    _dimStandoff: function(shape) {
+      var v = shape && shape.kind === "dimension" && shape.metadata && shape.metadata.standoff;
+      return typeof v === "number" && isFinite(v) ? v : 0;
+    },
+
+    // The two points a stood-off measurement measures (image px), and the
+    // unit normal its line stands off along. Null when it lies on them, or
+    // has no length.
+    _dimMeasured: function(shape, geom) {
+      var off = this._dimStandoff(shape);
+      var g = geom || (shape && shape.geometry);
+      if (!off || !g || !g.a || !g.b) return null;
+      var dx = g.b[0] - g.a[0], dy = g.b[1] - g.a[1];
+      var len = Math.hypot(dx, dy);
+      if (!(len > 0)) return null;
+      var nx = -dy / len, ny = dx / len;
+      return {
+        a: { x: g.a[0] - nx * off, y: g.a[1] - ny * off },
+        b: { x: g.b[0] - nx * off, y: g.b[1] - ny * off },
+        nx: nx, ny: ny
+      };
+    },
+
+    // An end handle of a stood-off measurement dragged to `pt`. The handles
+    // sit on the measured points, since those are what the user is placing
+    // (the line is placed by dragging the value). The dragged point goes to
+    // the pointer, the other stays, and the line keeps its standoff from
+    // the new span, on the same side. Returns the new geometry, or null
+    // when the measurement is not stood off (the plain end drag applies).
+    _dimEndDrag: function(shape, startGeom, idx, pt) {
+      var m = this._dimMeasured(shape, startGeom);
+      if (!m) return null;
+      var off = this._dimStandoff(shape);
+      var ma = idx === 0 ? { x: pt.x, y: pt.y } : m.a;
+      var mb = idx === 1 ? { x: pt.x, y: pt.y } : m.b;
+      var dx = mb.x - ma.x, dy = mb.y - ma.y;
+      var len = Math.hypot(dx, dy);
+      // The two points brought together: no direction to stand off along,
+      // so the last one is kept.
+      var nx = len > 0 ? -dy / len : m.nx, ny = len > 0 ? dx / len : m.ny;
+      return Object.assign({}, startGeom, {
+        a: [ma.x + nx * off, ma.y + ny * off],
+        b: [mb.x + nx * off, mb.y + ny * off]
+      });
+    },
+
+    // The other measurements a dragged one can line up with: every other
+    // saved dimension on the same page. Locked ones included, as for box
+    // snapping: they are the most reliable things on the board to line up
+    // with.
+    _dimNeighbours: function(shape) {
+      var out = [];
+      (this.shapes || []).forEach(function(s) {
+        if (!s || s === shape || s.kind !== "dimension" || !s.uuid) return;
+        if (shape && s.image_idx !== shape.image_idx) return;
+        var g = s.geometry;
+        if (g && g.a && g.b) out.push(s);
+      });
+      return out;
+    },
+
+    // Lining dimension lines up, as a string of them is on a plan. A
+    // measurement spans `ma`->`mb` (image px) with unit normal (nx, ny),
+    // and its line is being dragged to stand `standoff` off that span.
+    // If that brings it within reach of the line of another measurement
+    // running the same way, it is pulled exactly into line with it.
+    // Returns { standoff, guide: { a, b } } for the nearest such line (the
+    // guide spans both, to show what lined up), or null.
+    _dimLineMagnet: function(shape, ma, mb, nx, ny, standoff, scale) {
+      var ux = ny, uy = -nx;
+      var reach = DIM_MAGNET_PX / (scale || 1);
+      var best = null;
+      this._dimNeighbours(shape).forEach(function(o) {
+        var g = o.geometry;
+        var dx = g.b[0] - g.a[0], dy = g.b[1] - g.a[1];
+        var len = Math.hypot(dx, dy);
+        if (!(len > 0)) return;
+        // The same way, either direction, give or take a few degrees.
+        if (Math.abs(ux * dy - uy * dx) / len > 0.05) return;
+        var mx = (g.a[0] + g.b[0]) / 2, my = (g.a[1] + g.b[1]) / 2;
+        var d = (mx - ma[0]) * nx + (my - ma[1]) * ny;
+        var miss = Math.abs(d - standoff);
+        if (miss > reach || (best && miss >= best.miss)) return;
+        var along = [0, (mb[0] - ma[0]) * ux + (mb[1] - ma[1]) * uy,
+          (g.a[0] - ma[0]) * ux + (g.a[1] - ma[1]) * uy,
+          (g.b[0] - ma[0]) * ux + (g.b[1] - ma[1]) * uy];
+        var lo = Math.min.apply(null, along), hi = Math.max.apply(null, along);
+        best = {
+          miss: miss,
+          standoff: d,
+          guide: {
+            a: { x: ma[0] + ux * lo + nx * d, y: ma[1] + uy * lo + ny * d },
+            b: { x: ma[0] + ux * hi + nx * d, y: ma[1] + uy * hi + ny * d }
+          }
+        };
+      });
+      return best ? { standoff: best.standoff, guide: best.guide } : null;
+    },
+
+    // Joining measurements end to end. A measured point being placed at
+    // `pt` (image px) is pulled onto a measured point of another
+    // measurement within reach, so the two share it (and, both stood off,
+    // an extension line). Returns the point to use: the neighbour's, or
+    // `pt` itself.
+    //
+    // With `tips`, the ends of a stood-off neighbour's LINE take hold too
+    // (its arrow tips, where its extension lines meet it): that is where a
+    // string of dimensions is seen to join, and where the next one is
+    // naturally begun. The point returned then carries `dimFoot`, the
+    // measured point under that tip, for `_dimChainStandoff` to stand the
+    // new measurement off by the same amount.
+    _dimPointMagnet: function(shape, pt, tips) {
+      var self = this;
+      var scale = 1;
+      try { scale = this._markerScale() || 1; } catch (_) { scale = 1; }
+      var reach = DIM_MAGNET_PX / scale;
+      var best = null, bestD = reach;
+      this._dimNeighbours(shape).forEach(function(o) {
+        var m = self._dimMeasured(o);
+        var g = o.geometry;
+        var pts = m ? [m.a, m.b] : [{ x: g.a[0], y: g.a[1] }, { x: g.b[0], y: g.b[1] }];
+        if (m && tips) {
+          pts.push({ x: g.a[0], y: g.a[1], dimFoot: m.a });
+          pts.push({ x: g.b[0], y: g.b[1], dimFoot: m.b });
+        }
+        pts.forEach(function(q) {
+          var d = Math.hypot(q.x - pt.x, q.y - pt.y);
+          if (d <= bestD) { bestD = d; best = q; }
+        });
+      });
+      // No point within reach: anywhere along a stood-off neighbour's
+      // extension line takes hold too, at the spot nearest the pointer. A
+      // measurement begun there shares that extension line and stands off
+      // as far as that spot is from the measured point: a second row,
+      // inside the first.
+      if (!best && tips) {
+        this._dimNeighbours(shape).forEach(function(o) {
+          var m = self._dimMeasured(o);
+          if (!m) return;
+          var g = o.geometry;
+          [[m.a, g.a], [m.b, g.b]].forEach(function(seg) {
+            var f = seg[0], tx = seg[1][0], ty = seg[1][1];
+            var dx = tx - f.x, dy = ty - f.y;
+            var l2 = dx * dx + dy * dy;
+            if (!(l2 > 0)) return;
+            var t = Math.max(0, Math.min(1, ((pt.x - f.x) * dx + (pt.y - f.y) * dy) / l2));
+            var qx = f.x + dx * t, qy = f.y + dy * t;
+            var d = Math.hypot(qx - pt.x, qy - pt.y);
+            if (d <= bestD) { bestD = d; best = { x: qx, y: qy, dimFoot: f }; }
+          });
+        });
+      }
+      if (!best) return pt;
+      var out = Object.assign({}, pt, { x: best.x, y: best.y });
+      if (best.dimFoot) out.dimFoot = { x: best.dimFoot.x, y: best.dimFoot.y };
+      else delete out.dimFoot;
+      return out;
+    },
+
+    // The standoff a measurement drawn a->b (image px) takes when one of
+    // its ends was begun or ended on a neighbour's arrow tip, `v` being
+    // the step from that tip down to the measured point under it: the
+    // neighbour's own distance, on the neighbour's side, so the new line
+    // carries on the row and its extension line falls on the neighbour's.
+    // 0 when it was not drawn roughly along the row (more than about 20
+    // degrees off it): then it is just a measurement from that tip.
+    _dimChainStandoff: function(a, b, v) {
+      if (!v) return 0;
+      var dx = b.x - a.x, dy = b.y - a.y;
+      var len = Math.hypot(dx, dy), vl = Math.hypot(v.x, v.y);
+      if (!(len > 0) || !(vl > 0)) return 0;
+      var ux = dx / len, uy = dy / len;
+      if (Math.abs(v.x * ux + v.y * uy) > vl * 0.35) return 0;
+      return (-v.x * uy + v.y * ux) > 0 ? -vl : vl;
+    },
+
+    // A measurement begun on a neighbour's arrow tip `a` and drawn on to
+    // `pt` (image px) holds to the neighbour's row while the pointer stays
+    // within reach of it: the far end is put exactly on the row, so the
+    // new line is truly in line and its first extension line falls exactly
+    // on the neighbour's. Left alone when the end has itself taken hold of
+    // a point, or when it was not begun on a tip.
+    _dimRowMagnet: function(ds, a, pt) {
+      var v = ds && ds.chain;
+      if (!v || pt.dimFoot) return pt;
+      var vl = Math.hypot(v.x, v.y);
+      if (!(vl > 0)) return pt;
+      var scale = 1;
+      try { scale = this._markerScale() || 1; } catch (_) { scale = 1; }
+      var off = ((pt.x - a.x) * v.x + (pt.y - a.y) * v.y) / vl;
+      if (Math.abs(off) > DIM_MAGNET_PX / scale) return pt;
+      return Object.assign({}, pt, { x: pt.x - v.x / vl * off, y: pt.y - v.y / vl * off });
+    },
+
+    // Keep a dimension draft's standoff in step with how it is being drawn
+    // (see `_dimChainStandoff`): from the tip it was begun on, else from
+    // one its far end has taken hold of.
+    _dimDraftChain: function(ds, a, pt) {
+      var v = ds.chain || (pt.dimFoot ? { x: pt.dimFoot.x - pt.x, y: pt.dimFoot.y - pt.y } : null);
+      var off = this._dimChainStandoff(a, pt, v);
+      var meta = Object.assign({}, ds.metadata || {});
+      if (off) meta.standoff = off;
+      else delete meta.standoff;
+      ds.metadata = meta;
+    },
+
+    // The dimension tool moving over the board with nothing begun: a ring
+    // on the point a press here would take hold of (a neighbour's measured
+    // point, arrow tip or extension line), so the join is promised before
+    // the click that makes it. The same search the press runs, so what is
+    // shown is what happens.
+    _dimToolHover: function(pt) {
+      var held = this._dimPointMagnet({ kind: "dimension", image_idx: pt.imageIdx }, pt, true);
+      if (held === pt || !this.svg) { this._clearDimHover(); return; }
+      var dot = this._dimHoverDot;
+      if (!dot) {
+        dot = svgEl("circle", {
+          r: 7, fill: "none", stroke: "currentColor", "stroke-width": 2, "pointer-events": "none"
+        });
+        dot.classList.add("etcher-dim-magnet");
+        this.svg.appendChild(dot);
+        this._dimHoverDot = dot;
+      }
+      // In the colour the new measurement will be drawn in.
+      if (dot.style) dot.style.color = this.activeColor || "";
+      var c = this._imageToContainer(held);
+      dot.setAttribute("cx", c.x);
+      dot.setAttribute("cy", c.y);
+    },
+
+    _clearDimHover: function() {
+      var dot = this._dimHoverDot;
+      if (dot && dot.parentNode) dot.parentNode.removeChild(dot);
+      this._dimHoverDot = null;
+    },
+
+    // The ring shown on a measured point a measurement being drawn has
+    // taken hold of (image px), or none (`pt` null). Kept inside the
+    // draft's own group, so it goes when the draft does.
+    _syncDimMagnetDot: function(el, pt) {
+      if (!el || typeof el.querySelector !== "function") return;
+      var dot = el.querySelector(".etcher-dim-magnet");
+      if (!pt) {
+        if (dot && dot.parentNode) dot.parentNode.removeChild(dot);
+        return;
+      }
+      if (!dot) {
+        dot = svgEl("circle", {
+          r: 7, fill: "none", stroke: "currentColor", "stroke-width": 2, "pointer-events": "none"
+        });
+        dot.classList.add("etcher-dim-magnet");
+        el.appendChild(dot);
+      }
+      var c = this._imageToContainer(pt);
+      dot.setAttribute("cx", c.x);
+      dot.setAttribute("cy", c.y);
+    },
+
+    // A riding label dragged to image point `pt`. Along its line it
+    // slides, as ever. A measurement's value dragged ACROSS its line takes
+    // the line with it: the line stands off from its measured points, which
+    // stay where they are, joined to it by extension lines (see
+    // `_dimStandoff`). Brought back near them it drops onto them again. The
+    // value keeps whatever place it has against the line (on, above,
+    // under), so it is the value that follows the pointer, not the line.
+    // Returns false when the shaft has no length (nothing is guessed).
+    _dragShaftLabel: function(shape, pt) {
+      var g = shape.geometry;
+      var meta = Object.assign({}, shape.metadata || {});
+      if (shape.kind === "dimension" && g && g.a && g.b) {
+        var dx = g.b[0] - g.a[0], dy = g.b[1] - g.a[1];
+        var len = Math.hypot(dx, dy);
+        if (len > 0) {
+          var nx = -dy / len, ny = dx / len;
+          var off = this._dimStandoff(shape);
+          var ma = [g.a[0] - nx * off, g.a[1] - ny * off];
+          var mb = [g.b[0] - nx * off, g.b[1] - ny * off];
+          // How far the value's middle sits off its line as drawn.
+          var step = 0;
+          var box = shape._renderedTitleImage;
+          var t0 = typeof meta.title_offset === "number" ? meta.title_offset : 0.5;
+          var p0 = box ? this._shaftPointAt(g, t0) : null;
+          if (p0) {
+            step = (box.x + box.w / 2 - p0.x) * nx + (box.y + box.h / 2 - p0.y) * ny;
+          }
+          var scale = 1;
+          try { scale = this._markerScale() || 1; } catch (_) { scale = 1; }
+          var next = (pt.x - ma[0]) * nx + (pt.y - ma[1]) * ny - step;
+          // Into line with a neighbour's line if one is within reach;
+          // failing that, back onto its own points when near them.
+          var mag = this._dimLineMagnet(shape, ma, mb, nx, ny, next, scale);
+          this._dimGuide = mag ? mag.guide : null;
+          if (mag) next = Math.abs(mag.standoff) < 1e-6 ? 0 : mag.standoff;
+          else if (Math.abs(next) <= DIM_STANDOFF_SNAP_PX / scale) next = 0;
+          g = Object.assign({}, g, {
+            a: [ma[0] + nx * next, ma[1] + ny * next],
+            b: [mb[0] + nx * next, mb[1] + ny * next]
+          });
+          if (next) meta.standoff = next;
+          else delete meta.standoff;
+        }
+      }
+      var t = this._shaftOffsetFor(g, pt);
+      if (t == null) return false;
+      // A measurement's value slid to within reach of the middle of its
+      // line takes the middle exactly: that is where it belongs unless it
+      // was moved aside on purpose, and by eye it is never quite there.
+      if (shape.kind === "dimension" && g && g.a && g.b) {
+        var mScale = 1;
+        try { mScale = this._markerScale() || 1; } catch (_) { mScale = 1; }
+        var mLen = Math.hypot(g.b[0] - g.a[0], g.b[1] - g.a[1]);
+        if (Math.abs(t - 0.5) * mLen * mScale <= DIM_MAGNET_PX) t = 0.5;
+        // A tick across the line at its middle for as long as the value
+        // is being dragged: the mark to aim for, and the proof of having
+        // hit it. Small (client's call, twice): about half the value's
+        // height, so with the value sitting on it, it is behind the value.
+        this._dimMidTick = null;
+        if (mLen > 0) {
+          var tb = shape._renderedTitleImage;
+          var half = Math.max(7 / mScale, (tb ? tb.h / 2 : 0) + 3 / mScale) / 2;
+          var tnx = -(g.b[1] - g.a[1]) / mLen, tny = (g.b[0] - g.a[0]) / mLen;
+          var tmx = (g.a[0] + g.b[0]) / 2, tmy = (g.a[1] + g.b[1]) / 2;
+          this._dimMidTick = {
+            a: { x: tmx - tnx * half, y: tmy - tny * half },
+            b: { x: tmx + tnx * half, y: tmy + tny * half }
+          };
+        }
+      }
+      meta.title_offset = meta.standoff
+        ? this._dimClampT({ kind: shape.kind, metadata: meta, style: shape.style }, g, t, shape._renderedTitleImage)
+        : t;
+      shape.geometry = g;
+      shape.metadata = meta;
+      return true;
+    },
+
+    // A stood-off measurement's value stays between its extension lines:
+    // the offset `t` along the line, held far enough from each end for a
+    // value of `size` (image px) to clear them, by its reach along the
+    // line (its width when it runs along it or the line is level, less as
+    // an upright value's line steepens). A line too short for that holds
+    // the value at its middle. On its points, or with no size to go by,
+    // `t` is returned as it came.
+    _dimClampT: function(shape, g, t, size) {
+      if (!this._dimStandoff(shape) || !g || !g.a || !g.b || !size) return t;
+      var dx = g.b[0] - g.a[0], dy = g.b[1] - g.a[1];
+      var len = Math.hypot(dx, dy);
+      if (!(len > 0)) return t;
+      var reach = this._labelFollowsLine(shape)
+        ? size.w / 2
+        : (size.w * Math.abs(dx) + size.h * Math.abs(dy)) / len / 2;
+      var min = (reach + size.h * 0.1) / len;
+      if (min >= 0.5) return 0.5;
+      return Math.max(min, Math.min(1 - min, t));
+    },
+
+    // Whether image point `pt` is within `tol` of either extension line of
+    // a stood-off measurement (measured point to the end of its line).
+    // False for one lying on its points: it has none.
+    _nearDimExtension: function(shape, pt, tol) {
+      var m = this._dimMeasured(shape);
+      if (!m) return false;
+      var g = shape.geometry;
+      var segs = [[m.a, g.a], [m.b, g.b]];
+      for (var i = 0; i < 2; i++) {
+        var p = segs[i][0], qx = segs[i][1][0], qy = segs[i][1][1];
+        var dx = qx - p.x, dy = qy - p.y;
+        var l2 = dx * dx + dy * dy;
+        var t = l2 > 0 ? ((pt.x - p.x) * dx + (pt.y - p.y) * dy) / l2 : 0;
+        t = Math.max(0, Math.min(1, t));
+        var ex = pt.x - (p.x + dx * t), ey = pt.y - (p.y + dy * t);
+        if (ex * ex + ey * ey <= tol * tol) return true;
+      }
+      return false;
+    },
+
+    // The standoff of a stood-off measurement after its snapshot `sn`
+    // (geometry `g`, metadata `meta`) has been put through the point map
+    // `M` of a scale: how far the mapped line now stands from the mapped
+    // measured points, across the mapped line. Null when it was not stood
+    // off (nothing to keep).
+    _dimScaledStandoff: function(sn, M) {
+      var off = sn.meta && sn.meta.standoff;
+      var g = sn.g;
+      if (typeof off !== "number" || !isFinite(off) || !off || !g || !g.a || !g.b) return null;
+      var dx = g.b[0] - g.a[0], dy = g.b[1] - g.a[1];
+      var len = Math.hypot(dx, dy);
+      if (!(len > 0)) return null;
+      var nx = -dy / len, ny = dx / len;
+      var a2 = M(g.a), b2 = M(g.b);
+      var m2 = M([g.a[0] - nx * off, g.a[1] - ny * off]);
+      var ex = b2[0] - a2[0], ey = b2[1] - a2[1];
+      var el = Math.hypot(ex, ey);
+      if (!(el > 0)) return off;
+      return (a2[0] - m2[0]) * (-ey / el) + (a2[1] - m2[1]) * (ex / el);
+    },
+
+    // Where a measurement's line and arrowheads are drawn to (container
+    // px), given its true ends: the ends themselves, or, stood off between
+    // extension lines, half the line's weight short of each, so the round
+    // tips of the strokes end on the extension lines instead of poking out
+    // past them. Never more than a quarter of the line, so a tiny one does
+    // not turn inside out.
+    _dimInkEnds: function(shape, aC, bC, strokePx) {
+      if (!this._dimStandoff(shape)) return { a: aC, b: bC, inset: 0 };
+      var dx = bC.x - aC.x, dy = bC.y - aC.y;
+      var len = Math.hypot(dx, dy);
+      if (!(len > 0)) return { a: aC, b: bC, inset: 0 };
+      var inset = Math.min(strokePx / 2, len / 4);
+      var ux = dx / len, uy = dy / len;
+      return {
+        a: { x: aC.x + ux * inset, y: aC.y + uy * inset },
+        b: { x: bC.x - ux * inset, y: bC.y - uy * inset },
+        inset: inset
+      };
+    },
+
+    // Draw a stood-off measurement's two extension lines, from each
+    // measured point to a little past the end of the line; none when the
+    // line lies on its points. `aC`/`bC` are the line's ends in container
+    // px, `strokePx` its weight on screen.
+    _syncDimExtensions: function(shape, el, aC, bC, strokePx) {
+      if (!el) return;
+      var have = el.querySelectorAll(".etcher-dim-ext");
+      var m = this._dimMeasured(shape);
+      var i;
+      if (!m) {
+        for (i = 0; i < have.length; i++) {
+          if (have[i].parentNode) have[i].parentNode.removeChild(have[i]);
+        }
+        return;
+      }
+      var lines = [];
+      for (i = 0; i < 2; i++) {
+        var ln = have[i];
+        if (!ln) {
+          ln = svgEl("line", { stroke: "currentColor", fill: "none", "stroke-linecap": "round" });
+          ln.classList.add("etcher-dim-ext");
+          // Under the line and its arrowheads.
+          el.insertBefore(ln, el.firstChild);
+        }
+        lines.push(ln);
+      }
+      var over = DIM_EXT_OVERSHOOT_PX * strokePx / LINE_WEIGHT_PX;
+      var ends = [[m.a, aC], [m.b, bC]];
+      for (i = 0; i < 2; i++) {
+        var from = this._imageToContainer(ends[i][0]);
+        var to = ends[i][1];
+        var ex = to.x - from.x, ey = to.y - from.y;
+        var el2 = Math.hypot(ex, ey) || 1;
+        lines[i].setAttribute("x1", from.x);
+        lines[i].setAttribute("y1", from.y);
+        lines[i].setAttribute("x2", to.x + ex / el2 * over);
+        lines[i].setAttribute("y2", to.y + ey / el2 * over);
+        // Styled as the line is, by the same routine: its weight, its
+        // opacity and its dash pattern. The measurement reads as one
+        // drawn thing, and changes as one.
+        this._applyShaftStroke(lines[i], shape, strokePx, true);
+      }
+    },
+
+    // Whether a riding label turns to run along its line
+    // (`style.title_follow: "line"`) rather than staying upright.
+    _labelFollowsLine: function(shape) {
+      return !!(shape && this._labelRidesShaft(shape.kind) && shape.style &&
+        shape.style.title_follow === "line");
+    },
+
+    // The line's direction under its label, in degrees, flipped where
+    // needed so words along it never read upside down on screen: the angle
+    // seen is kept in [-90, 90), a vertical line reading bottom to top.
+    _shaftLabelDeg: function(shape) {
+      var g = shape && shape.geometry, m = (shape && shape.metadata) || {};
+      if (!g || !g.a || !g.b) return 0;
+      var t = typeof m.title_offset === "number" ? Math.max(0, Math.min(1, m.title_offset)) : 0.5;
+      var p0 = this._shaftPointAt(g, Math.max(0, t - 0.01));
+      var p1 = this._shaftPointAt(g, Math.min(1, t + 0.01));
+      if (!p0 || !p1 || (p0.x === p1.x && p0.y === p1.y)) return 0;
+      var deg = Math.atan2(p1.y - p0.y, p1.x - p0.x) * 180 / Math.PI;
+      var board = 0;
+      try { board = this._canvasRotation() || 0; } catch (_) { board = 0; }
+      var seen = (((deg + board) % 360) + 540) % 360 - 180;
+      if (seen >= 90 - 1e-6) seen -= 180;
+      if (seen < -90 - 1e-6) seen += 180;
+      return seen - board;
     },
 
     // A shaft's stroke width in on-screen px. A styled width lives in canvas
@@ -10217,6 +10641,60 @@
       popup.appendChild(tbAlignSection);
       self._tbAlignSection = tbAlignSection;
 
+      // A measurement's value: where it sits against its line, and whether
+      // it stays upright or runs along the line. Shown for measurements
+      // only (see `_syncMeasureRow`).
+      var measureSection = document.createElement("div");
+      measureSection.className = "etcher-label-section etcher-measure-label";
+      var msHead = document.createElement("div");
+      msHead.className = "etcher-params-label";
+      msHead.textContent = "Value position";
+      measureSection.appendChild(msHead);
+      var msPlace = document.createElement("div");
+      msPlace.className = "etcher-marker-dash etcher-align-row";
+      var msFollow = document.createElement("div");
+      msFollow.className = "etcher-marker-dash etcher-align-row";
+      var msIcon = function(prop, value) {
+        var open = '<svg width="20" height="16" viewBox="0 0 20 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">';
+        if (prop === "place") {
+          if (value === "on") return open + '<path d="M2 8H5.5M14.5 8H18"/><rect x="7" y="5.5" width="6" height="5" rx="1" fill="currentColor" stroke="none"/></svg>';
+          if (value === "above") return open + '<path d="M2 11.5H18"/><rect x="7" y="3.5" width="6" height="5" rx="1" fill="currentColor" stroke="none"/></svg>';
+          return open + '<path d="M2 4.5H18"/><rect x="7" y="7.5" width="6" height="5" rx="1" fill="currentColor" stroke="none"/></svg>';
+        }
+        // A letter beside a slanted line: standing straight, or leaning
+        // the way the line runs. A letter shows which way is up; a plain
+        // block did not.
+        var letter = '<text x="7" y="9.2" text-anchor="middle" font-size="10" font-weight="700" ' +
+          'font-family="ui-sans-serif, system-ui, sans-serif" fill="currentColor" stroke="none"';
+        if (value === "line") return open + '<path d="M6.5 15L18.5 3"/>' + letter + ' transform="rotate(-45 7 5.7)">A</text></svg>';
+        return open + '<path d="M6.5 15L18.5 3"/>' + letter + '>A</text></svg>';
+      };
+      var msBtn = function(row, prop, value, title) {
+        var b = document.createElement("button");
+        b.type = "button";
+        b.dataset.measureLabel = prop + ":" + value;
+        b.title = title;
+        b.setAttribute("aria-label", title);
+        b.innerHTML = msIcon(prop, value);
+        b.addEventListener("click", function(e) {
+          e.preventDefault();
+          self._setMeasureLabel(prop, value);
+        });
+        row.appendChild(b);
+        return b;
+      };
+      self._measureLabelBtns = [
+        msBtn(msPlace, "place", "on", "Value on the line"),
+        msBtn(msPlace, "place", "above", "Value above the line"),
+        msBtn(msPlace, "place", "below", "Value under the line"),
+        msBtn(msFollow, "follow", "viewer", "Value stays upright"),
+        msBtn(msFollow, "follow", "line", "Value turns with the line")
+      ];
+      measureSection.appendChild(msPlace);
+      measureSection.appendChild(msFollow);
+      popup.appendChild(measureSection);
+      self._measureSection = measureSection;
+
       // The choice rows — line type, fill, corners, label position — fold
       // into one slim row of buttons, each showing its current choice and
       // opening a small pop-up with the options. The rows themselves stay
@@ -10234,7 +10712,7 @@
       // the controls themselves, moved into the pop-up while it is open and
       // back after, so their wiring and sync are untouched. The compact
       // strip keeps them inline.
-      [o.row, bgRow, dashRow, fillRow, cs.row, labelSection, tbAlignSection]
+      [o.row, bgRow, dashRow, fillRow, cs.row, labelSection, tbAlignSection, measureSection]
         .forEach(function(r) { r.classList.add("etcher-in-chips"); });
       // Thickness and label size stay out, each one slim line — an icon,
       // the control, its value — since they are the two reached for most.
@@ -10291,6 +10769,11 @@
             var sel = (self._tbAlignBtns || []).filter(function(b) { return b.classList.contains("is-selected") && /^h:/.test(b.dataset.tbAlign); })[0];
             return sel ? sel.innerHTML : alignIcon("h", "left");
           } },
+        { key: "measure", title: "Position of the measurement value: where it sits and how it turns", caption: "Pos", rows: [measureSection],
+          face: function() {
+            var sel = (self._measureLabelBtns || []).filter(function(b) { return b.classList.contains("is-selected") && /^place:/.test(b.dataset.measureLabel); })[0];
+            return sel ? sel.innerHTML : msIcon("place", "on");
+          } },
         { key: "position", title: "Label position", caption: "Label", rows: [labelSection],
           face: function() {
             var list = (self._titleAlignBtns || []).concat(self._titleFreeBtn ? [self._titleFreeBtn] : []);
@@ -10321,7 +10804,7 @@
       // between groups — only between groups that are showing (see
       // `_syncPanelSeps`).
       self._panelSeps = [];
-      [w.row, fontRow, chipsRow, o.row, bgRow, dashRow, fillRow, cs.row, labelSection, tbAlignSection]
+      [w.row, fontRow, chipsRow, o.row, bgRow, dashRow, fillRow, cs.row, labelSection, tbAlignSection, measureSection]
         .forEach(function(item) {
           if (item === "|") {
             var sep = document.createElement("div");
@@ -10552,6 +11035,12 @@
         return this.selectedShapes.filter(eligible);
       }
       if (eligible(this.editingShape)) return [this.editingShape];
+      // A measurement's value is the measurement: with its number in focus
+      // (clicked, or being typed) the line's own settings stay on offer
+      // and act on it, instead of the panel emptying down to the value's
+      // placement as it does for the label of a box.
+      var lab = this.editingTitleShape || (this._textEditor && this._textEditor.shape);
+      if (lab && lab.kind === "dimension") return [lab];
       return [];
     },
 
@@ -10578,6 +11067,12 @@
     // inspection untouched, so clicking around shapes to compare them
     // never changes what the next drawn shape looks like.
     _syncStyleInspector: function() {
+      // A selection made or dropped under the cursor shows or hides the
+      // whole panel (see `_panelWanted`).
+      if (this.stylePanel &&
+          this.stylePanel.classList.contains("is-active") !== this._panelWanted()) {
+        this._syncStylePanel();
+      }
       // Ahead of everything else: the swatches below are read (and the
       // matching one highlighted) straight after, so the row has to be the
       // right five first.
@@ -10656,7 +11151,9 @@
       // which IS fillable.
       if (this._paramsFillRow) {
         var self = this;
-        var fillable = (!targets.length && !strokeless &&
+        // …unless the tool in hand draws bare lines (line, arrow,
+        // measurement), which have no inside to fill.
+        var fillable = (!targets.length && !strokeless && !this._armedShaftTool() &&
             !this._armedInkTool()) ||
           targets.some(function(s) { return self._isStrokeShape(s.kind); });
         this._paramsFillRow.style.display = fillable ? "" : "none";
@@ -10665,6 +11162,7 @@
       this._syncLabelBgRow();
       this._syncCornerRows();
       this._syncTextboxAlign();
+      this._syncMeasureRow();
       this._syncLabelSection();
       this._refreshLabelSwatch();
       this._syncStyleChips();
@@ -10694,6 +11192,77 @@
         if (g > 0) groups[g - 1].sep.style.display = vis && anyAbove ? "" : "none";
         anyAbove = anyAbove || vis;
       }
+    },
+
+    // The measurements the value controls act on: the one whose value is
+    // being typed, the selection's, or the one in edit mode.
+    _measureTargetShapes: function() {
+      var dim = function(s) { return !!s && s.kind === "dimension"; };
+      if (this._textEditor && this._textEditor.shape) {
+        return dim(this._textEditor.shape) ? [this._textEditor.shape] : [];
+      }
+      if (this.selectedShapes && this.selectedShapes.length) return this.selectedShapes.filter(dim);
+      if (dim(this.editingShape)) return [this.editingShape];
+      return dim(this.editingTitleShape) ? [this.editingTitleShape] : [];
+    },
+
+    // With a measuring tool armed and nothing focused, the controls set
+    // how the next measurement's value is drawn.
+    _measureDefaultsShown: function() {
+      return (this.activeTool === "dimension" || this.activeTool === "measure") &&
+        !this._textEditor && !(this.selectedShapes && this.selectedShapes.length) &&
+        !this.editingShape && !this.editingTitleShape;
+    },
+
+    _measureLabelDefaults: function() {
+      var place = this._getPref("measure_place");
+      return {
+        place: place === "above" || place === "below" ? place : "on",
+        follow: this._getPref("measure_follow") === "line" ? "line" : "viewer"
+      };
+    },
+
+    // The measurement-value controls show for measurements only, lit for
+    // the first one's choices.
+    _syncMeasureRow: function() {
+      if (!this._measureSection) return;
+      var targets = this._measureTargetShapes();
+      var show = targets.length > 0 || this._measureDefaultsShown();
+      this._measureSection.style.display = show ? "" : "none";
+      if (!show) return;
+      var cur = targets.length
+        ? { place: this._labelPlace(targets[0]), follow: this._labelFollowsLine(targets[0]) ? "line" : "viewer" }
+        : this._measureLabelDefaults();
+      (this._measureLabelBtns || []).forEach(function(b) {
+        var parts = b.dataset.measureLabel.split(":");
+        b.classList.toggle("is-selected", cur[parts[0]] === parts[1]);
+      });
+    },
+
+    // Set where a measurement's value sits ("place": on | above | below)
+    // or how it turns ("follow": viewer | line). One undo step per shape.
+    // With no measurement in focus it sets the default for new ones; a
+    // freshly drawn one sets it too, so the next comes out the same.
+    _setMeasureLabel: function(prop, value) {
+      var self = this;
+      var shapes = this._measureTargetShapes();
+      if (!shapes.length || this._freshTargets(shapes)) {
+        this._setPref("measure_" + prop, value);
+      }
+      shapes.forEach(function(shape) {
+        var before = self._snapshotShape(shape);
+        var patch = {};
+        patch["title_" + prop] = value;
+        shape.style = Object.assign({}, shape.style || {}, patch);
+        self._renderShape(shape);
+        if (self.editingShape === shape) {
+          try { self._positionAllHandles(shape); } catch (_) {}
+        }
+        if (shape.uuid) self._pushUndo(shape.uuid, before, self._snapshotShape(shape));
+      });
+      if (shapes.length) this._emitChanged();
+      this._syncMeasureRow();
+      this._syncStyleChips();
     },
 
     // The text-in-the-box placement shows for text boxes only, lit for the
@@ -11268,7 +11837,7 @@
         self._applyPickedColor(hex);
       }
 
-      function attachDrag(el, onMove) {
+      function attachDrag(el, onMove, closeOnRelease) {
         el.addEventListener("pointerdown", function(e) {
           e.preventDefault();
           e.stopPropagation();
@@ -11284,6 +11853,9 @@
             // (A label-swatch pick persists through the prefs mechanism
             // inside _applyPickedColor; the palette didn't change.)
             if (self._pickEditsPalette()) self._emitColorsChanged();
+            // Letting go of the ring is the choice made. Not on a cancelled
+            // pointer, which chose nothing.
+            if (closeOnRelease && ev.type === "pointerup") self._closePopup();
           }
           el.addEventListener("pointermove", move);
           el.addEventListener("pointerup", up);
@@ -11291,8 +11863,11 @@
         });
       }
 
-      attachDrag(ring, ringEvent);
-      attachDrag(slider, sliderEvent);
+      // The ring closes the picker on release; the lightness slider under it
+      // does not, so a colour can be made lighter or darker first and the
+      // ring then turned to finish.
+      attachDrag(ring, ringEvent, true);
+      attachDrag(slider, sliderEvent, false);
     },
 
     // -------------------------------------------------------------------------
@@ -12055,6 +12630,15 @@
       if (st.ink === "highlighter" || st.ink === "marker") return st.ink;
       return st.opacity != null && st.opacity <= HIGHLIGHT_OPACITY
         ? "highlighter" : "marker";
+    },
+
+    // A tool in hand that draws a bare line: the line and arrow tools, the
+    // dimension tool, the laser measure. What they draw has no inside to
+    // fill.
+    _armedShaftTool: function() {
+      var t = this.activeTool;
+      return !!this.annotationMode &&
+        (t === "line" || t === "arrow" || t === "dimension" || t === "measure");
     },
 
     _armedInkTool: function() {
@@ -15539,6 +16123,7 @@
       var prevTool = self.activeTool;
       setTimeout(function() { self._syncTransformBox(); }, 0);
       if (self.activeTool !== toolKey) self._cancelDraft();
+      self._clearDimHover();
       // Leaving the eraser tool clears any in-flight hover preview
       // so a grayed shape doesn't get stuck looking "about to delete"
       // after the user picks a different tool.
@@ -16422,8 +17007,10 @@
     // How far a shape's label is turned: a turned box's own angle; for a
     // shape built from points (whose turns are baked into its points) the
     // turns the knob has given it, kept as `style.title_rotation`. A label
-    // riding an arrow or a dimension stays upright along its line.
+    // riding an arrow or a dimension stays upright along its line, unless
+    // it is set to turn with the line (`_labelFollowsLine`).
     _labelRot: function(shape) {
+      if (this._labelFollowsLine(shape)) return this._shaftLabelDeg(shape);
       if (!shape || this._labelRidesShaft(shape.kind) || this._isTextKind(shape.kind)) return 0;
       if (this._isBoxRotatable(shape)) return this._shapeRot(shape);
       var r = shape.style && shape.style.title_rotation;
@@ -17194,6 +17781,23 @@
             shaftEl.setAttribute("y2", bC.y);
           }
 
+          // Stood off from what it measures: the extension lines back to
+          // the measured points.
+          self._syncDimExtensions(shape, el, aC, bC, dimStroke);
+          // Between extension lines the arrows stop ON them. A stroke's
+          // round tip reaches half its weight past the point it is drawn
+          // to, which put each arrowhead's nose out the far side of its
+          // extension line; drawn that much short, the ink ends on it.
+          var dimEnds = self._dimInkEnds(shape, aC, bC, dimStroke);
+          aC = dimEnds.a;
+          bC = dimEnds.b;
+          if (shaftEl && dimEnds.inset) {
+            shaftEl.setAttribute("x1", aC.x);
+            shaftEl.setAttribute("y1", aC.y);
+            shaftEl.setAttribute("x2", bC.x);
+            shaftEl.setAttribute("y2", bC.y);
+          }
+
           // V-arrowheads at each endpoint, opening backward toward the
           // other end. `_vArrowPoints` returns "" for a degenerate line
           // (length 0) — draft state during the very first pointermove
@@ -17249,6 +17853,26 @@
             self._applyShaftStroke(
               lineShaft, shape, self._shaftStrokePx(shape, LINE_WEIGHT_PX), true
             );
+            // A pen draft: the corners already set, behind the segment that
+            // is still following the pointer.
+            if (shape.pen && shape.pen.length > 1) {
+              var trail = el.querySelector(".etcher-line-trail");
+              if (!trail) {
+                trail = svgEl("polyline", {
+                  stroke: "currentColor", fill: "none",
+                  "stroke-linecap": "round", "stroke-linejoin": "round"
+                });
+                trail.classList.add("etcher-line-trail");
+                el.insertBefore(trail, lineShaft);
+              }
+              trail.setAttribute("points", shape.pen.map(function(p) {
+                var c = self._imageToContainer({ x: p[0], y: p[1] });
+                return c.x + "," + c.y;
+              }).join(" "));
+              self._applyShaftStroke(
+                trail, shape, self._shaftStrokePx(shape, LINE_WEIGHT_PX), true
+              );
+            }
           }
           bboxTopImage = {
             x: (lAImg.x + lBImg.x) / 2,
@@ -17399,6 +18023,8 @@
 
       // A frame round a selection follows its shapes.
       self._xfNoteRender(shape);
+      // And so does the blue line along a hovered or selected one.
+      if (shape._outline) self._scheduleOutlines();
 
       // Badge last, so it reads the geometry this render just wrote.
       self._renderBadge(shape);
@@ -18186,6 +18812,7 @@
       tbox.deg = (tbox.deg || 0) + lRot;
       this._setRotateTransform(rectEl, tbox);
       var turn = rectEl ? rectEl.getAttribute("transform") : null;
+      M.dy = this._labelInkShift(shape, M);
       this._pointDraw(shape, M, tbox.x, tbox.y, str, rectEl, textEl, turn);
       shape._renderedTitleImage = { x: titleBox.x, y: titleBox.y, w: titleBox.w, h: titleBox.h };
       var tw = M.natW * str.x, th = M.natH * str.y;
@@ -18339,11 +18966,32 @@
           if (typeof meta.title_offset === "number") {
             dt = Math.max(0, Math.min(1, meta.title_offset));
           }
+          // Stood off, it keeps between its extension lines, wherever it
+          // was slid to and however the line has been shortened since.
+          dt = this._dimClampT(shape, dg, dt, size);
           // Along the ROUTED shaft, bends included — the a->b chord stays
           // put when the middle is dragged into a bend, which left the
           // label hovering over where the line used to be.
           var dp = this._shaftPointAt(dg, dt);
           if (dp) {
+            // Above or below: its middle steps off the line, far enough
+            // for the box to clear it — half its height when it runs along
+            // the line, half its reach across the line when it is upright.
+            var place = this._labelPlace(shape);
+            if (place !== "on") {
+              var la = this._shaftLabelDeg(shape) * Math.PI / 180;
+              var lScale = 1, lStroke = 2;
+              try {
+                lScale = this._markerScale() || 1;
+                lStroke = this._renderedStrokePx(shape) || 2;
+              } catch (_) {}
+              var reach = this._labelFollowsLine(shape)
+                ? size.h / 2
+                : (size.w * Math.abs(Math.sin(la)) + size.h * Math.abs(Math.cos(la))) / 2;
+              var off = (reach + lStroke / lScale / 2 + size.h * 0.04) *
+                (place === "above" ? 1 : -1);
+              dp = { x: dp.x + Math.sin(la) * off, y: dp.y - Math.cos(la) * off };
+            }
             return {
               x: dp.x - size.w / 2, y: dp.y - size.h / 2, w: size.w, h: size.h
             };
@@ -18618,7 +19266,7 @@
       ]);
       var handleColor = point ? POINT_HANDLE_COLOR : self._handleColor(shape);
       this.titleHandles = positions.map(function(pt, idx) {
-        var h = svgEl("circle", { r: 5 });
+        var h = svgEl("circle", { r: HANDLE_R });
         h.classList.add("etcher-handle", "etcher-title-handle");
         h.style.color = handleColor;
         h.dataset.index = idx;
@@ -18832,18 +19480,25 @@
         // freely: the pointer is projected onto the shaft and the position
         // stored as a 0–1 offset. Free positioning would let the label drift
         // away from the thing it rides — and a dimension's label is the
-        // measurement, an arrow's is the name of the pointing.
+        // measurement, an arrow's is the name of the pointing. (Dragged
+        // across its line, a measurement's value takes the line with it:
+        // see `_dragShaftLabel`.)
         if (self._labelRidesShaft(shape.kind)) {
           // Projected onto the routed shaft — segment by segment, bends
           // included — so the label follows a bent arrow instead of the
           // invisible chord between its endpoints. A zero-length shaft
           // returns null; the offset is left alone rather than guessed.
-          var tProj = self._shaftOffsetFor(shape.geometry, pt);
-          if (tProj != null) {
-            shape.metadata = Object.assign({}, shape.metadata || {}, {
-              title_offset: tProj
-            });
+          if (self._dragShaftLabel(shape, pt)) {
             self._renderShape(shape);
+            // Lined up with another measurement: show what with.
+            // …and where the middle of its line is.
+            var dimGuides = [self._dimGuide, self._dimMidTick].filter(Boolean);
+            if (dimGuides.length) self._renderSnapGuides(dimGuides);
+            else if (self._snapGuideEls) self._clearSnapGuides();
+            // A measurement's line may have moved with its value.
+            if (self.editingShape === shape) {
+              try { self._positionAllHandles(shape); } catch (_) {}
+            }
             if (self.editingTitleShape === shape) {
               self._positionAllTitleHandles(shape);
             }
@@ -18871,6 +19526,9 @@
       }
       function onUp(ev) {
         tg.classList.remove("is-dragging");
+        self._dimGuide = null;
+        self._dimMidTick = null;
+        if (self._snapGuideEls) self._clearSnapGuides();
         try { tg.releasePointerCapture(ev.pointerId); } catch (_) {}
         tg.removeEventListener("pointermove", onMove);
         tg.removeEventListener("pointerup", onUp);
@@ -20021,6 +20679,16 @@
       }
       if (!this._armedToolEdits(hit)) return null;
 
+      // The dimension tool pressed on a measured point of an existing
+      // measurement starts the next one of a string there, rather than
+      // grabbing the one it would join. (Its line, its value and the rest
+      // of its extension lines still grab; so do its handles, which sit
+      // above the canvas once it is selected.)
+      if (hit.kind === "dimension" && this._dimPointMagnet &&
+          this._dimPointMagnet({ kind: "dimension", image_idx: hit.image_idx }, pt, true) !== pt) {
+        return null;
+      }
+
       var tol = 8 / this._screenPerImagePx(pt);
       var g = hit.geometry;
 
@@ -20164,9 +20832,14 @@
       // so a drag that does come draws from where it started. Not the
       // eraser (a tap on a shape is how it erases one) and not mid-polygon
       // or mid-callout (those presses are vertices of the draft).
-      if (this._hasSelection() && this.activeTool !== "eraser" &&
+      //
+      // A label in focus counts as well (a measurement's value just
+      // dragged to pull its line out is left focused): the click that
+      // puts it down is not also the first point of a new measurement.
+      if ((this._hasSelection() || this.editingTitleShape) && this.activeTool !== "eraser" &&
           !this.draftPolygon && !this.draftCallout) {
         var onShape = this._pressLetsGoOnShape(pt);
+        if (this.editingTitleShape) this._exitTitleEditMode();
         this._exitEditMode();
         if (typeof this._clearSelection === "function") this._clearSelection();
         if (!onShape) this._pendingDraw = { pt: pt, shift: !!e.shiftKey };
@@ -20238,6 +20911,9 @@
       else if (this.draftCallout && this.draftCallout.armed) draft = this.draftCallout;
       if (!draft) return false;
 
+      // The line tool is a pen: each click is one more corner (see `_penPlace`).
+      if (draft === this.draftState && draft.kind === "line") return this._penPlace(draft, pt);
+
       var anchor = draft.kind === "callout"
         ? { x: draft.geometry.anchor[0], y: draft.geometry.anchor[1] }
         : (draft.kind === "circle" ? draft.center : draft.anchor);
@@ -20290,6 +20966,8 @@
           }
         } else if (this.activeTool === "arrow") {
           this._arrowToolHover(e);
+        } else if (this.activeTool === "dimension") {
+          this._dimToolHover(this._toImage(e));
         } else if (this.activeTool === "eraser" && this._erasingActive) {
           this._eraserMove(this._toImage(e));
         } else if (this.activeTool === "eraser") {
@@ -20374,6 +21052,11 @@
         return;
       }
       if (!this.draftState) return;
+      // An armed draft is placed by a PRESS (`_placeArmedDraft`), never by a
+      // release: the release of the click that set a pen corner, or of the
+      // right button that ends the line, must not also commit a segment out
+      // to wherever the pointer is.
+      if (this.draftState.armed) return;
       var pt = this._toImage(e);
       this.draftState.shift = !!e.shiftKey;
       switch (this.draftState.kind) {
@@ -22240,6 +22923,16 @@
         case "line":
         case "dimension": {
           var ax = g.a[0], ay = g.a[1], bx = g.b[0], by = g.b[1];
+          // A stood-off measurement reaches down its extension lines to
+          // the points it measures: they are part of what is selected,
+          // framed and brought into view.
+          var feet = shape.kind === "dimension" && this._dimMeasured ? this._dimMeasured(shape) : null;
+          if (feet) {
+            return fromPoints([
+              { x: ax, y: ay }, { x: bx, y: by },
+              { x: feet.a.x, y: feet.a.y }, { x: feet.b.x, y: feet.b.y }
+            ]);
+          }
           return {
             x: Math.min(ax, bx),
             y: Math.min(ay, by),
@@ -22327,7 +23020,12 @@
         case "marker":
         case "freehand": return this._freehandFlatten(g);
         case "line":
-        case "dimension": return g.a && g.b ? [g.a, g.b] : [];
+        case "dimension": {
+          if (!g.a || !g.b) return [];
+          // Its measured points too, when it stands off from them.
+          var m = shape.kind === "dimension" && this._dimMeasured ? this._dimMeasured(shape) : null;
+          return m ? [g.a, g.b, [m.a.x, m.a.y], [m.b.x, m.b.y]] : [g.a, g.b];
+        }
       }
       return null;
     },
@@ -23342,6 +24040,11 @@
     // whether the press was consumed, so an Escape with nothing to do
     // falls through to the host page.
     _escapeLadder: function() {
+      // A pen line with corners set is finished, not thrown away.
+      if (this._penActive() && this.draftState.pen && this.draftState.pen.length >= 2) {
+        this._penFinish();
+        return true;
+      }
       if (this.draftState || this.draftPolygon || this.draftCallout) {
         this._cancelDraft();
         return true;
@@ -23726,6 +24429,11 @@
           }
           self._renderShape(snap.shape);
         });
+        // A shape can be in the selection AND the one whose dots are up (a
+        // box-selected shape picks them up once it has been moved): they
+        // go with it. Without this they stayed where the drag started.
+        var ed = self.editingShape;
+        if (ed && self.selectedShapes.indexOf(ed) !== -1) self._positionAllHandles(ed);
       }
 
       function onUp(ev) {
@@ -23768,7 +24476,146 @@
     // same accounting the group move keeps.
 
     _xfOwnsSingle: function(shape) {
-      return !!shape && !shape.readonly && (shape.kind === "marker" || shape.kind === "freehand");
+      if (!shape || shape.readonly) return false;
+      if (shape.kind === "marker") return true;
+      if (shape.kind !== "freehand") return false;
+      // A line of straight runs (the line tool's many-cornered line) is
+      // moved by the dot on each of its corners, like a two-point line: no
+      // frame around one on its own. A drawn curve keeps the frame.
+      var nodes = shape.geometry && shape.geometry.nodes;
+      return !(nodes && nodes.length && nodes.every(function(n) { return !n.hIn && !n.hOut; }));
+    },
+
+    // ---- The outline -------------------------------------------------------
+    //
+    // How a shape says "the pointer is on me" and "I am selected": a thin
+    // blue line along the middle of its own lines, the way Affinity marks
+    // one. It replaces the blue glow, which was a filter on the shape itself
+    // and so tinted whatever it was laid over (a 25% line went solid blue).
+    // This is a separate element: a copy of the shape's geometry, stroked
+    // thin and blue, sitting straight after the shape so it is over the
+    // shape's ink and under every handle dot. A picture or a video has no
+    // line to trace and gets a box; text already frames itself.
+    _wireOutlines: function(root) {
+      var self = this;
+      if (this._outlineObserver || typeof MutationObserver !== "function" || !root) return;
+      // Hover and selection are classes set from many places, and a shape
+      // can be re-stacked or re-made under them: watching the overlay is
+      // the one place that sees all of it. The work itself is a no-op when
+      // nothing it draws from has changed.
+      this._outlineObserver = new MutationObserver(function() { self._scheduleOutlines(); });
+      this._outlineObserver.observe(root, {
+        subtree: true, childList: true, attributes: true, attributeFilter: ["class"]
+      });
+    },
+
+    _scheduleOutlines: function() {
+      if (this._outlinePending) return;
+      this._outlinePending = true;
+      var self = this;
+      var run = function() { self._outlinePending = false; try { self._syncOutlines(); } catch (_) {} };
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(run); else setTimeout(run, 16);
+    },
+
+    _outlineWanted: function(shape) {
+      var el = shape && shape.el;
+      if (!el || !el.parentNode || !this.annotationMode || shape.kind === "text") return false;
+      var cl = el.classList;
+      if (cl.contains("is-draft") || cl.contains("is-erasing")) return false;
+      return cl.contains("is-hovered") || cl.contains("is-selected") ||
+        cl.contains("is-multi-selected") || cl.contains("is-editing");
+    },
+
+    _syncOutlines: function() {
+      var self = this;
+      (this.shapes || []).forEach(function(shape) {
+        var want = self._outlineWanted(shape);
+        var old = shape._outline;
+        if (!want) {
+          if (old) { if (old.parentNode) old.parentNode.removeChild(old); shape._outline = null; shape._outlineSig = null; }
+          return;
+        }
+        // Everything the outline is drawn from. Shapes are re-rendered in
+        // screen px on every pan and zoom, so this covers those too.
+        var sig = shape.el.outerHTML;
+        if (old && shape._outlineSig === sig && old.parentNode === shape.el.parentNode &&
+            shape.el.nextSibling === old) return;
+        if (old && old.parentNode) old.parentNode.removeChild(old);
+        var made = self._buildOutline(shape);
+        shape._outline = made;
+        shape._outlineSig = made ? sig : null;
+        if (made) shape.el.parentNode.insertBefore(made, shape.el.nextSibling);
+      });
+      // A shape that is gone leaves nothing behind.
+      var live = (this.shapes || []).map(function(s) { return s._outline; });
+      var root = this.handle && this.handle.container;
+      if (root) {
+        Array.prototype.forEach.call(root.querySelectorAll(".etcher-outline"), function(o) {
+          if (live.indexOf(o) === -1 && o.parentNode) o.parentNode.removeChild(o);
+        });
+      }
+    },
+
+    _buildOutline: function(shape) {
+      var el = shape.el;
+      var BLUE = "#3b82f6";
+      var paint = function(d) {
+        d.setAttribute("fill", "none");
+        d.setAttribute("stroke", BLUE);
+        d.setAttribute("stroke-width", "1.25");
+        d.setAttribute("stroke-linecap", "round");
+        d.setAttribute("stroke-linejoin", "round");
+        // Inline, and marked important: the stylesheet styles some shapes
+        // by tag, and the copy must not pick that up.
+        d.style.setProperty("fill", "none", "important");
+        d.style.setProperty("stroke", BLUE, "important");
+        d.style.setProperty("stroke-width", "1.25px", "important");
+        d.style.setProperty("stroke-opacity", "1", "important");
+      };
+      if (shape.kind === "image" || shape.kind === "video" || shape.kind === "audio") {
+        var box;
+        try { box = el.getBBox(); } catch (_) { return null; }
+        if (!box || !(box.width > 0) || !(box.height > 0)) return null;
+        var r = svgEl("rect", { x: box.x, y: box.y, width: box.width, height: box.height });
+        var t = el.getAttribute("transform");
+        if (t) r.setAttribute("transform", t);
+        paint(r);
+        r.setAttribute("class", "etcher-outline");
+        return r;
+      }
+      var KEEP = /^(id|class|style|opacity|filter|mask|clip-path|marker-start|marker-end|stroke-dasharray)$/;
+      var strip = function(n) {
+        Array.prototype.slice.call(n.attributes).forEach(function(a) {
+          if (KEEP.test(a.name) || a.name.indexOf("data-") === 0) n.removeAttribute(a.name);
+        });
+      };
+      var copy = el.cloneNode(true);
+      var from = [el].concat(Array.prototype.slice.call(el.querySelectorAll("*")));
+      var to = [copy].concat(Array.prototype.slice.call(copy.querySelectorAll("*")));
+      var drop = [];
+      var kept = 0;
+      for (var i = 0; i < to.length; i++) {
+        var d = to[i], o = from[i];
+        var tag = d.tagName.toLowerCase();
+        var line = /^(line|path|polyline|polygon|rect|circle|ellipse)$/.test(tag);
+        if (d !== copy) {
+          var cs = null;
+          try { cs = window.getComputedStyle(o); } catch (_) { cs = null; }
+          // Parts a shape keeps for itself (hit areas, hidden frames) and
+          // things that are not lines stay out.
+          var clear = function(v) { return v === "none" || v === "transparent" || v === "rgba(0, 0, 0, 0)"; };
+          var unseen = cs && (cs.display === "none" || cs.visibility === "hidden" ||
+            ((clear(cs.stroke) || parseFloat(cs.strokeOpacity) === 0) &&
+             (clear(cs.fill) || parseFloat(cs.fillOpacity) === 0)));
+          if (unseen || !(line || tag === "g")) { drop.push(d); continue; }
+        }
+        strip(d);
+        if (line) { paint(d); kept++; }
+      }
+      drop.forEach(function(d) { if (d.parentNode) d.parentNode.removeChild(d); });
+      if (!kept) return null;
+      copy.setAttribute("class", "etcher-outline");
+      return copy;
     },
 
     _xfTargets: function() {
@@ -23784,9 +24631,29 @@
 
     // The union of the targets' boxes in image px, a stroke's own width
     // included so the frame stands around the ink, not its centre line.
-    _xfUnion: function(targets) {
+    //
+    // With an `angle` the frame is a turned one: the box returned is the
+    // tight box around the targets measured along axes turned by `angle`,
+    // placed so that turning it by `angle` about its own middle puts it
+    // where it belongs. At no angle it is the plain upright union.
+    _xfUnion: function(targets, angle) {
       var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
       var self = this;
+      if (angle) {
+        targets.forEach(function(s) {
+          var hull = self._xfHull(s);
+          if (!hull) return;
+          hull.pts.forEach(function(p) {
+            var q = self._rotatePoint(p, 0, 0, -angle);
+            minX = Math.min(minX, q.x - hull.pad); minY = Math.min(minY, q.y - hull.pad);
+            maxX = Math.max(maxX, q.x + hull.pad); maxY = Math.max(maxY, q.y + hull.pad);
+          });
+        });
+        if (!isFinite(minX)) return null;
+        var mid = this._rotatePoint({ x: (minX + maxX) / 2, y: (minY + maxY) / 2 }, 0, 0, angle);
+        var tw = maxX - minX, th = maxY - minY;
+        return { x: mid.x - tw / 2, y: mid.y - th / 2, w: tw, h: th };
+      }
       targets.forEach(function(s) {
         var bb = self._shapeBBoxImagePx(s);
         if (!bb) return;
@@ -23797,6 +24664,66 @@
       });
       if (!isFinite(minX)) return null;
       return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+    },
+
+    // What a shape reaches to, for a turned frame to stand around: points in
+    // image px, and how far the ink spreads past them.
+    _xfHull: function(s) {
+      var g = s && s.geometry;
+      if (!g) return null;
+      var obj = function(p) { return { x: p[0], y: p[1] }; };
+      var pad = (s.kind === "marker" || s.kind === "freehand") &&
+        s.style && s.style.width > 0 ? s.style.width / 2 : 0;
+      if (s.kind === "circle") return { pts: [{ x: g.cx, y: g.cy }], pad: g.r || 0 };
+      if (s.kind === "arrow") return { pts: this._arrowRoute(g) || [], pad: 0 };
+      var pts = this._turnablePoints(s);
+      if (pts) return { pts: pts.map(obj), pad: pad };
+      var self = this;
+      var b = this._isBoxRotatable(s) ? this._rotBox(s) : this._shapeBBoxImagePx(s);
+      if (!b) return null;
+      var bw = b.w != null ? b.w : b.width, bh = b.h != null ? b.h : b.height;
+      var rot = this._shapeRot(s);
+      var cx = b.x + bw / 2, cy = b.y + bh / 2;
+      return {
+        pts: [{ x: b.x, y: b.y }, { x: b.x + bw, y: b.y }, { x: b.x + bw, y: b.y + bh }, { x: b.x, y: b.y + bh }]
+          .map(function(q) { return self._rotatePoint(q, cx, cy, rot); }),
+        pad: 0
+      };
+    },
+
+    // How far a shape has been turned, however its kind keeps that.
+    _xfShapeAngle: function(s) {
+      return this._isBoxRotatable(s) ? this._shapeRot(s) : this._shapeTurn(s);
+    },
+
+    _xfAngleSig: function(targets) {
+      var self = this;
+      return targets.map(function(s) {
+        return (s.uuid || "") + ":" + Math.round(self._xfShapeAngle(s) * 100);
+      }).join("|");
+    },
+
+    // The angle the frame stands at. Turning a selection leaves its frame
+    // turned: it used to spring back upright on release, a new and bigger
+    // box around shapes that had not changed shape. The angle a selection
+    // was last turned to is kept for as long as those same shapes stay as
+    // turned as they were then (so an undo of the turn drops it); failing
+    // that, shapes that all carry the same turn of their own stand in a
+    // frame turned that far, which is how one turned shape keeps its frame
+    // through a reload.
+    _xfAngle: function(targets) {
+      if (!targets || !targets.length) return 0;
+      var memo = this._xfMemo;
+      if (memo && memo.sig === this._xfAngleSig(targets)) return memo.angle;
+      var self = this;
+      var first = this._xfShapeAngle(targets[0]);
+      if (!first) return 0;
+      for (var i = 0; i < targets.length; i++) {
+        var s = targets[i];
+        var turns = self._isBoxRotatable(s) || s.kind === "arrow" || !!self._turnablePoints(s);
+        if (!turns || Math.abs(self._xfShapeAngle(s) - first) > 0.01) return 0;
+      }
+      return first;
     },
 
     _syncTransformBox: function() {
@@ -23823,7 +24750,7 @@
       stem.style.color = "#3b82f6";
       this.svg.appendChild(stem);
       var corners = [0, 1, 2, 3].map(function(i) {
-        var c = svgEl("circle", { r: 5 });
+        var c = svgEl("circle", { r: HANDLE_R });
         c.classList.add("etcher-handle", "etcher-xf-corner");
         c.style.color = "#3b82f6";
         c.dataset.corner = String(i);
@@ -23833,7 +24760,7 @@
         self._addGrabHalo(c, HANDLE_GRAB_RADIUS, onDown);
         return c;
       });
-      var knob = svgEl("circle", { r: 5 });
+      var knob = svgEl("circle", { r: HANDLE_R });
       knob.classList.add("etcher-handle", "etcher-rotate-handle", "etcher-xf-knob");
       knob.style.color = "#3b82f6";
       knob.setAttribute("aria-label", "Rotate");
@@ -23859,15 +24786,17 @@
     _positionTransformBox: function() {
       var xf = this._xf;
       if (!xf) return;
-      var box = xf.drag ? xf.drag.box : this._xfUnion(xf.targets);
+      var angle = xf.drag ? xf.drag.angle : this._xfAngle(xf.targets);
+      var box = xf.drag ? xf.drag.box : this._xfUnion(xf.targets, angle);
       if (!box) return;
       xf.box = box;
+      xf.angle = angle;
       var scale = 1;
       try { scale = this._markerScale() || 1; } catch (_) { scale = 1; }
       var pad = 4 / scale;
       var b = { x: box.x - pad, y: box.y - pad, w: box.w + 2 * pad, h: box.h + 2 * pad };
       var c = { x: box.x + box.w / 2, y: box.y + box.h / 2 };
-      var turn = xf.turn || 0;
+      var turn = angle + (xf.turn || 0);
       var self = this;
       var put = function(p) { return self._rotatePoint(p, c.x, c.y, turn); };
       var pts = [
@@ -23901,6 +24830,8 @@
     _xfContains: function(pt) {
       var b = this._xf && this._xf.box;
       if (!b || !pt) return false;
+      // A turned frame: ask in its own axes.
+      if (this._xf.angle) pt = this._rotatePoint(pt, b.x + b.w / 2, b.y + b.h / 2, -this._xf.angle);
       var scale = 1;
       try { scale = this._markerScale() || 1; } catch (_) { scale = 1; }
       var pad = 4 / scale;
@@ -23936,7 +24867,7 @@
       this._hideTooltip();
       this._suspendMidpointHighlight();
       var snaps = this._xfSnapshot(xf.targets);
-      xf.drag = { box: Object.assign({}, xf.box), snaps: snaps, changed: false };
+      xf.drag = { box: Object.assign({}, xf.box), angle: xf.angle || 0, snaps: snaps, changed: false };
       var refresh = function() {
         snaps.forEach(function(sn) { self._renderShape(sn.shape); });
         var ed = self.editingShape;
@@ -23960,6 +24891,13 @@
         if (self.svg) self.svg.classList.remove("is-rotating");
         self._resumeMidpointHighlight();
         var changed = xf.drag && xf.drag.changed;
+        // Turned: the frame stays at the angle it was let go at.
+        if (changed && xf.turn) {
+          self._xfMemo = {
+            sig: self._xfAngleSig(xf.targets),
+            angle: self._xfNorm(xf.drag.angle + xf.turn)
+          };
+        }
         xf.drag = null;
         xf.turn = null;
         if (changed) {
@@ -23985,12 +24923,20 @@
       var P = C[(i + 2) % 4], Q = C[i];
       var v0 = { x: Q.x - P.x, y: Q.y - P.y };
       var MIN = 0.02;
+      // A turned frame scales in its own axes: the pointer is read there,
+      // and the shapes scale evenly about where the fixed corner really is.
+      // (Each axis on its own would shear shapes that are not square to the
+      // frame, so Shift's free scaling is for an upright frame only.)
+      var th = this._xf.angle || 0;
+      var mid = { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+      var Preal = th ? this._rotatePoint(P, mid.x, mid.y, th) : P;
       this._xfDrag(el, e, function(ev, d) {
         var pt = self._toImage(ev);
+        if (th) pt = self._rotatePoint(pt, mid.x, mid.y, -th);
         var v = { x: pt.x - P.x, y: pt.y - P.y };
         var sx, sy;
         var thinX = Math.abs(v0.x) < 1e-6, thinY = Math.abs(v0.y) < 1e-6;
-        if (ev.shiftKey && !thinX && !thinY) {
+        if (ev.shiftKey && !th && !thinX && !thinY) {
           sx = Math.max(MIN, v.x / v0.x);
           sy = Math.max(MIN, v.y / v0.y);
         } else {
@@ -23999,7 +24945,12 @@
         }
         d.box = { x: Math.min(P.x, P.x + v0.x * sx), y: Math.min(P.y, P.y + v0.y * sy),
           w: Math.abs(v0.x * sx), h: Math.abs(v0.y * sy) };
-        d.snaps.forEach(function(sn) { self._xfScaleShape(sn, P, sx, sy); });
+        if (th) {
+          // Kept as the box that, turned about its own middle, is the frame.
+          var at = self._rotatePoint({ x: d.box.x + d.box.w / 2, y: d.box.y + d.box.h / 2 }, mid.x, mid.y, th);
+          d.box = { x: at.x - d.box.w / 2, y: at.y - d.box.h / 2, w: d.box.w, h: d.box.h };
+        }
+        d.snaps.forEach(function(sn) { self._xfScaleShape(sn, Preal, sx, sy); });
       });
     },
 
@@ -24093,6 +25044,13 @@
         var lc = Mo({ x: lb.x + lb.w / 2, y: lb.y + lb.h / 2 });
         var lw = lb.w * k, lh = lb.h * k;
         s.metadata = Object.assign({}, sn.meta, { title_box: { x: lc.x - lw / 2, y: lc.y - lh / 2, w: lw, h: lh } });
+      }
+      // A stood-off measurement's measured points scale with the rest, so
+      // its standoff is whatever now lies between them and the line: longer
+      // with the frame, and to the other side when the frame is flipped.
+      var soff = s.kind === "dimension" && sn.meta ? this._dimScaledStandoff(sn, M) : null;
+      if (soff != null) {
+        s.metadata = Object.assign({}, s.metadata || sn.meta, { standoff: soff });
       }
       // Point text writes its own box from its size: render it, then set
       // it back about the middle the scale asked for.
@@ -24975,9 +25933,21 @@
       this._applyShapeColor(g, this.activeColor);
       this.svg.appendChild(g);
 
+      // …and starts on one when begun beside it.
+      this._clearDimHover();
+      var freeStart = pt;
+      pt = this._dimPointMagnet({ kind: "dimension", image_idx: pt.imageIdx }, pt, true);
+      this._syncDimMagnetDot(g, pt !== freeStart ? pt : null);
       this.draftState = {
         kind: "dimension",
         anchor: pt,
+        // Where the press actually was, when the start was pulled onto a
+        // neighbour's point: a click is judged against this, not against
+        // the anchor a magnet's reach away (see `_commitDimension`).
+        press: freeStart,
+        // Begun on a neighbour's arrow tip: the step down to the measured
+        // point under it (see `_dimDraftChain`).
+        chain: pt.dimFoot ? { x: pt.dimFoot.x - pt.x, y: pt.dimFoot.y - pt.y } : null,
         geometry: { a: [pt.x, pt.y], b: [pt.x, pt.y] },
         el: g,
         style: this._styleForNewShape("dimension")
@@ -25005,6 +25975,18 @@
       }
       if (headSnap) pt = { x: headSnap.x, y: headSnap.y };
       else if (ds.shift) pt = this._constrainShaftPoint(a, pt);
+      // A new measurement ends on a neighbour's measured point when drawn
+      // up to it.
+      else if (ds.kind === "dimension") {
+        var freeEnd = pt;
+        pt = this._dimPointMagnet({ kind: "dimension", image_idx: pt.imageIdx }, pt, true);
+        var onPoint = pt !== freeEnd;
+        pt = this._dimRowMagnet(ds, a, pt);
+        this._dimDraftChain(ds, a, pt);
+        // A ring on the point it has taken hold of, so the join is seen
+        // before it is made.
+        this._syncDimMagnetDot(ds.el, onPoint ? pt : null);
+      }
       // Merged rather than replaced: an arrow draft carries `points` /
       // `from` / `to` as well, and rebuilding the object from a and b alone
       // would drop them — leaving the render to read a routed path that no
@@ -25030,7 +26012,11 @@
       // `_isClickGesture`, not by a pixel count, so a hand-jitter "drag"
       // still counts as a click at any zoom.
       var a = this.draftState.anchor;
-      if (this._isClickGesture(a, pt)) {
+      // Judged from where the press was. A start pulled onto a neighbour's
+      // point sits up to a magnet's reach from the press, which read a
+      // plain click as a tiny drag and placed a measurement of no length.
+      var ds0 = this.draftState;
+      if (this._isClickGesture(ds0.armed ? a : (ds0.press || a), pt)) {
         this.draftState.armed = true;
         this._syncDraftHandles();
         return;
@@ -25038,7 +26024,89 @@
       // An arrow settles its head (snap included) at the release point.
       if (this.draftState.kind === "arrow") this._updateDimension(pt);
       else if (this.draftState.shift) pt = this._constrainShaftPoint(a, pt);
+      // A measurement released beside a neighbour's measured point ends on
+      // it, as the draft showed.
+      else if (this.draftState.kind === "dimension") {
+        pt = this._dimPointMagnet({ kind: "dimension", image_idx: pt.imageIdx }, pt, true);
+        pt = this._dimRowMagnet(this.draftState, a, pt);
+        this._dimDraftChain(this.draftState, a, pt);
+        // Pulled back onto the very point it started from (a second click
+        // beside the same neighbour): nothing to place yet.
+        if (this._isClickGesture(a, pt)) {
+          this.draftState.armed = true;
+          this._syncDraftHandles();
+          return;
+        }
+      }
       this._commitShaftDraft(this._shaftGeometry(a, pt));
+    },
+
+    // ---- The line tool as a pen ------------------------------------------
+    //
+    // Click, and the line follows the pointer; every further click sets a
+    // corner there and the line carries on from it. It ends on a right
+    // click, Enter, Escape, or a second click on the corner just set (a
+    // double-click). Press-drag-release still draws one straight line in a
+    // single gesture, as it always did.
+    //
+    // Two corners commit as the plain `line` they always were. Three or more
+    // commit as a `freehand` of corner nodes with no curve handles: that
+    // kind already is an open path of nodes (drawn, hit, erased, scaled,
+    // turned, baked and edited node by node), so a bent line needs no new
+    // geometry and older readers show it as it is.
+    _penPlace: function(d, pt) {
+      if (d.shift) pt = this._constrainShaftPoint(d.anchor, pt);
+      if (this._isTooCloseToPlace(d.anchor, pt)) {
+        // On the corner just set: with one corner that is a double-click
+        // that never drew anything, with more it is "done".
+        this._penFinish();
+        return true;
+      }
+      if (!d.pen) d.pen = [[d.anchor.x, d.anchor.y]];
+      d.pen.push([pt.x, pt.y]);
+      d.anchor = { x: pt.x, y: pt.y };
+      d.geometry = { a: [pt.x, pt.y], b: [pt.x, pt.y] };
+      this._renderShape(d);
+      return true;
+    },
+
+    // Whether a pen line is being drawn (a line draft following the pointer).
+    _penActive: function() {
+      var d = this.draftState;
+      return !!d && d.kind === "line" && !!d.armed;
+    },
+
+    // End the pen line with the corners set so far; the segment still
+    // following the pointer is dropped. Returns true when there was one.
+    _penFinish: function() {
+      if (!this._penActive()) return false;
+      var d = this.draftState;
+      var pts = d.pen || [];
+      var trail = d.el && d.el.querySelector(".etcher-line-trail");
+      if (trail) trail.remove();
+      if (pts.length < 2) { this._cancelDraft(); return true; }
+      if (pts.length === 2) {
+        d.pen = null;
+        this._commitShaftDraft({ a: pts[0].slice(), b: pts[1].slice() });
+        return true;
+      }
+      var nodes = pts.map(function(p) {
+        return { p: [p[0], p[1]], hIn: null, hOut: null, type: "corner" };
+      });
+      var path = svgEl("path", { "stroke-width": "2", fill: "none" });
+      path.classList.add("etcher-shape");
+      this._applyShapeColor(path, this.activeColor);
+      this.svg.appendChild(path);
+      if (d.el && d.el.parentNode) d.el.parentNode.removeChild(d.el);
+      d.el = path;
+      d.geometry = { nodes: nodes };
+      // The line tool's own style, not the freehand tool's, and explicitly
+      // unfilled: a freehand with no fill mode is tinted (the default every
+      // older drawing relies on), and a bent line is not a body. The panel
+      // can still turn a fill on.
+      var penStyle = Object.assign({}, this._styleForNewShape("line"), { fill: "none" });
+      this._finalizeShape("freehand", { nodes: nodes }, path, null, penStyle);
+      return true;
     },
 
     // The geometry a shaft draft commits with. Built off the draft's own so
@@ -25067,6 +26135,7 @@
       var kind = this.draftState.kind;
       el.classList.remove("is-draft");
       if (kind === "arrow") this._removeTargetDots();
+      if (kind === "dimension") this._syncDimMagnetDot(el, null);
       // The dimension drops straight into its label editor on release
       // (head dev's call, restoring the prompt his earlier call removed —
       // with the half that mattered kept): the editor opens focused for
@@ -25126,10 +26195,13 @@
       var g = svgEl("g");
       g.classList.add("etcher-shape", "etcher-line", "is-draft");
 
+      // Round ends, like a marker stroke and like the arrow's shaft: a line
+      // cut square at each end reads as a different pen from the rest.
       var shaft = svgEl("line", {
         "stroke-width": "2",
         stroke: "currentColor",
-        fill: "none"
+        fill: "none",
+        "stroke-linecap": "round"
       });
       shaft.classList.add("etcher-line-shaft");
 
@@ -26166,6 +27238,35 @@
       };
     },
 
+    // How far a riding label's words move inside their box, in container
+    // px down (negative: up). On the line they sit centred in it. Set above
+    // or below the line, they move to the side of the box the line is on:
+    // the box is cut for the tallest letters and the deepest tails, so a
+    // row of digits left a tail's depth of nothing between itself and the
+    // line. What these words actually paint is measured, and all but a
+    // sliver of the room on the line's side is closed.
+    _labelInkShift: function(shape, M) {
+      var place = this._labelPlace(shape);
+      if (place === "on" || !M || M.empty) return 0;
+      var above = place === "above";
+      var keep = M.pad * 0.35;
+      var boxInk = (above ? M.met.desc : M.met.asc) * M.fontPx;
+      var ink = boxInk;
+      try {
+        if (!this._measureCanvas) this._measureCanvas = document.createElement("canvas");
+        var ctx = this._measureCanvas.getContext("2d");
+        ctx.font = "500 " + TEXT_MEASURE_FONT_PX + "px " + M.family;
+        var line = above ? M.lines[M.lines.length - 1] : M.lines[0];
+        var tm = ctx.measureText(line || "");
+        var v = above ? tm.actualBoundingBoxDescent : tm.actualBoundingBoxAscent;
+        if (typeof v === "number" && isFinite(v)) {
+          ink = Math.max(0, Math.min(boxInk, v / TEXT_MEASURE_FONT_PX * M.fontPx));
+        }
+      } catch (_) { ink = boxInk; }
+      var room = Math.max(0, M.pad + boxInk - ink - keep);
+      return above ? room : -room;
+    },
+
     // Draw a measured point text with its top-left at (tx, ty), stretched
     // about that corner. `turn` is the rotation already on the rect and
     // text (a label turns them one by one), kept ahead of the stretch;
@@ -26189,7 +27290,7 @@
       }
       if (ttext) {
         ttext.setAttribute("x", tx + pad);
-        ttext.setAttribute("y", ty + pad + M.met.asc * fontPx);
+        ttext.setAttribute("y", ty + pad + M.met.asc * fontPx + (M.dy || 0));
         ttext.setAttribute("font-size", fontPx);
         ttext.setAttribute("font-family", M.family);
         ttext.setAttribute("font-weight", "500");
@@ -26211,7 +27312,7 @@
       shape._pointLayout = {
         tx: tx, ty: ty, pad: pad, fontPx: fontPx, met: M.met,
         sx: str.x, sy: str.y, natW: M.natW, natH: M.natH,
-        turn: turn || null
+        turn: turn || null, dy: M.dy || 0
       };
       return shape._pointLayout;
     },
@@ -26375,10 +27476,7 @@
           // As the label's own drag moves it: along its line for a shaft
           // rider, anywhere (and out of any alignment) for the rest.
           if (self._labelRidesShaft(shape.kind)) {
-            var tProj = self._shaftOffsetFor(shape.geometry, pt);
-            if (tProj != null) {
-              shape.metadata = Object.assign({}, shape.metadata || {}, { title_offset: tProj });
-            }
+            self._dragShaftLabel(shape, pt);
           } else {
             shape.metadata = Object.assign({}, shape.metadata || {}, {
               title_box: { x: startLabel.x + dx, y: startLabel.y + dy, w: startLabel.w, h: startLabel.h },
@@ -26397,6 +27495,11 @@
         }
         self._renderShape(shape);
         self._positionPointHandles(shape);
+        // A measurement's value dragged across its line moves the line: its
+        // end handles go with it.
+        if (part === "label" && self.editingShape === shape && self._labelRidesShaft(shape.kind)) {
+          try { self._positionAllHandles(shape); } catch (_) {}
+        }
       }
       function onUp() {
         document.removeEventListener("pointermove", onMove, true);
@@ -26893,6 +27996,7 @@
     _onPointerLeave: function() {
       this._clearEraserHover();
       this._clearClosestMidpoint();
+      this._clearDimHover();
     },
 
     _eraserMove: function(pt) {
@@ -27126,6 +28230,9 @@
           // A heavy line is a bigger target than a hairline: half its width
           // is already ON it before any grab pad is added.
           tol = Math.max(tol, this._shaftHalfWidthImagePx(shape));
+          // A stood-off measurement's extension lines are part of it, and
+          // the part nearest the thing being measured: they answer too.
+          if (this._nearDimExtension(shape, pt, tol)) return true;
 
           // Near an end of a DIMENSION, the V-arrowhead is part of the
           // shape and has to be part of the target. It reaches out
@@ -27667,7 +28774,7 @@
           // The top pad makes up the difference so the caret sits on them.
           if (L.met) {
             var edBase = 0.55 + (L.met.fontAsc - L.met.fontDesc) / 2;
-            input.style.paddingTop = Math.max(0, (L.pad - iy) / k + edPx * (L.met.asc - edBase)) + "px";
+            input.style.paddingTop = Math.max(0, (L.pad - iy + (L.dy || 0)) / k + edPx * (L.met.asc - edBase)) + "px";
           }
           input.style.width = (roomW / k) + "px";
           input.style.height = (roomH / k) + "px";
@@ -28343,7 +29450,7 @@
     // Shared finalize + cancel
     // -------------------------------------------------------------------------
 
-    _finalizeShape: function(kind, geometry, el, afterCreate) {
+    _finalizeShape: function(kind, geometry, el, afterCreate, styleOverride) {
       var uuid = genUuidV7();
       el.setAttribute("data-uuid", uuid);
       // Suppress Fresco's `tap` event when the user later taps this
@@ -28354,7 +29461,7 @@
       // hit-test that relied on the topmost-element heuristic; the
       // data attr is the explicit-opt-in path.
       el.setAttribute("data-fresco-suppress-tap", "");
-      var style = this._styleForNewShape(kind);
+      var style = styleOverride || this._styleForNewShape(kind);
       var shape = {
         uuid: uuid,
         kind: kind,
@@ -28362,6 +29469,12 @@
         style: style,
         el: el
       };
+      // A measurement drawn on from a neighbour's row is born stood off
+      // like it (see `_dimDraftChain`).
+      var born = kind === "dimension" && this.draftState && this.draftState.metadata;
+      if (born && typeof born.standoff === "number" && born.standoff) {
+        shape.metadata = { standoff: born.standoff };
+      }
       // Strip mode: tag the shape with the image it was drawn on so the
       // pushed `etcher:annotations-changed` payload carries `image_idx`,
       // and so subsequent hit-tests / handle renders / interactions can
@@ -28786,7 +29899,8 @@
           var lnShaft = svgEl("line", {
             "stroke-width": "2",
             stroke: "currentColor",
-            fill: "none"
+            fill: "none",
+            "stroke-linecap": "round"
           });
           lnShaft.classList.add("etcher-line-shaft");
           el.appendChild(lnShaft);
@@ -29188,7 +30302,7 @@
       var handleColor = self._handleColor(shape);
 
       this.handles = positions.map(function(pt, idx) {
-        var h = svgEl("circle", { r: 5 });
+        var h = svgEl("circle", { r: HANDLE_R });
         h.classList.add("etcher-handle");
         // Draft dots are markers, not grab targets — the class is what
         // the `.is-drawing` stylesheet rule keys on to let the active
@@ -29237,7 +30351,7 @@
         stem.classList.add("etcher-rotate-stem");
         stem.style.color = POINT_HANDLE_COLOR;
         this.svg.appendChild(stem);
-        var knob = svgEl("circle", { r: 5 });
+        var knob = svgEl("circle", { r: HANDLE_R });
         knob.classList.add("etcher-handle", "etcher-rotate-handle");
         knob.style.color = this._isPointFrame(shape) ? POINT_HANDLE_COLOR : this._handleColor(shape);
         knob.setAttribute("aria-label", "Rotate");
@@ -29249,7 +30363,7 @@
         this.rotateStem = stem;
       }
       if (shape.kind === "text" && this._textboxFixed(shape)) {
-        var sd = svgEl("circle", { r: 4.5 });
+        var sd = svgEl("circle", { r: HANDLE_R });
         sd.classList.add("etcher-handle", "etcher-scale-handle");
         sd.style.color = this._handleColor(shape);
         sd.setAttribute("aria-label", "Scale the box and its text");
@@ -29931,12 +31045,7 @@
       handleEl.addEventListener("pointercancel", onUp);
     },
 
-    // Resolve the color that vector handles should paint themselves
-    // with for `shape`. Picks the explicitly-styled color first,
-    // falls back to the in-progress active swatch (for drafts) and
-    // finally to the same default blue the shape stroke uses, so a
-    // shape that's never had a custom color picked still has matching
-    // handles instead of an unrelated orange.
+    // The colour a shape's handle dots are drawn in.
     _handleColor: function(shape) {
       // Point text wears black handles whatever its colour, as Affinity's
       // do: they are the tool's controls, not part of the drawing, and a
@@ -29947,8 +31056,10 @@
         var ink = this._titleColorFor(shape);
         if (ink) return ink;
       }
-      if (shape && shape.style && shape.style.color) return shape.style.color;
-      if (this.activeColor) return this.activeColor;
+      // Every other shape: the selection blue, whatever the shape's colour.
+      // The dots used to wear the shape's own colour, which made them part
+      // of the drawing: a red line's red dots read as blobs on its ends, and
+      // on a busy board nothing said "this is a control".
       return "#3b82f6";
     },
 
@@ -30064,7 +31175,9 @@
       var els = [];
       for (var a = 0; a < arguments.length; a++) {
         (arguments[a] || []).forEach(function(h) {
-          if (h && h._grab && h._grab.parentNode) els.push(h._grab);
+          // A hidden handle competes with nobody.
+          if (h && h._grab && h._grab.parentNode &&
+              !(h._grab.style && h._grab.style.display === "none")) els.push(h._grab);
         });
       }
       if (!els.length) return;
@@ -30152,7 +31265,7 @@
           self.svg.appendChild(line);
           ed.lines.push({ el: line, nodeIdx: i, side: side });
 
-          var dot = svgEl("circle", { r: 4 });
+          var dot = svgEl("circle", { r: 3 });
           dot.classList.add("etcher-handle", "etcher-bezier-handle");
           dot.style.color = color;
           self.svg.appendChild(dot);
@@ -30164,7 +31277,7 @@
           self._addGrabHalo(dot, HANDLE_GRAB_RADIUS, onDotDown);
         });
 
-        var anchor = svgEl("circle", { r: 5 });
+        var anchor = svgEl("circle", { r: HANDLE_R });
         anchor.classList.add("etcher-handle", "etcher-anchor-handle");
         if (node.type === "corner") anchor.classList.add("is-corner");
         anchor.style.color = color;
@@ -30208,8 +31321,18 @@
         var node = nodes[c.nodeIdx];
         if (!node) return;
         var h = c.type === "in" ? node.hIn : c.type === "out" ? node.hOut : null;
-        if (c.type !== "anchor" && !h) { c.el.style.display = "none"; return; }
+        // A curve dot a node does not have is hidden, and its grab zone with
+        // it: left in place the zone still took presses, and (never having
+        // been positioned) sat on top of every other hidden one, which read
+        // as "neighbours touching" and shrank every zone on the path to the
+        // minimum.
+        if (c.type !== "anchor" && !h) {
+          c.el.style.display = "none";
+          if (c.el._grab) c.el._grab.style.display = "none";
+          return;
+        }
         c.el.style.display = "";
+        if (c.el._grab) c.el._grab.style.display = "";
         var pt = c.type === "anchor"
           ? { x: node.p[0], y: node.p[1] }
           : { x: node.p[0] + h[0], y: node.p[1] + h[1] };
@@ -30433,6 +31556,47 @@
       return true;
     },
 
+    // Whether a press on one of this shape's handles belongs to the armed
+    // tool instead: the dimension tool on a measurement, with nothing
+    // already being drawn.
+    _handlePressDraws: function(shape) {
+      return !!(this.annotationMode && this.activeTool === "dimension" &&
+        shape && shape.kind === "dimension" && !this.draftState);
+    },
+
+    // Hand a press that landed on a handle to whatever lies under it, as
+    // the press it would have been had the handle not been there. True
+    // when something took it.
+    _passPressToCanvas: function(handleEl, e) {
+      if (typeof document === "undefined" || !document.elementsFromPoint ||
+          typeof PointerEvent !== "function") return false;
+      var under = null;
+      var stack = document.elementsFromPoint(e.clientX, e.clientY) || [];
+      for (var i = 0; i < stack.length; i++) {
+        var cl = stack[i].classList;
+        // Not another handle, and not a handle's grab disc: on a touch
+        // screen each dot has an invisible disc under it that forwards to
+        // the same handler, and handing the press to that would bring it
+        // straight back here.
+        if (stack[i] === handleEl || (cl && (cl.contains("etcher-handle") ||
+            cl.contains("etcher-grab") || cl.contains("etcher-handle-midpoint")))) continue;
+        under = stack[i];
+        break;
+      }
+      if (!under) return false;
+      e.preventDefault();
+      e.stopPropagation();
+      under.dispatchEvent(new PointerEvent("pointerdown", {
+        bubbles: true, cancelable: true, composed: true, view: e.view,
+        clientX: e.clientX, clientY: e.clientY, screenX: e.screenX, screenY: e.screenY,
+        button: e.button, buttons: e.buttons,
+        ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey,
+        pointerId: e.pointerId, pointerType: e.pointerType, isPrimary: e.isPrimary,
+        pressure: e.pressure, width: e.width, height: e.height
+      }));
+      return true;
+    },
+
     // Returns image-px positions for each handle, in an order each kind's
     // drag handler can reference by index.
     _handlePositions: function(shape) {
@@ -30532,11 +31696,21 @@
           ];
         }
         case "dimension":
-        case "line":
+        case "line": {
+          // A stood-off measurement is held by the points it measures,
+          // at the feet of its extension lines, not by its line's ends.
+          var dimFeet = this._dimMeasured(shape);
+          if (dimFeet) {
+            return [
+              { x: dimFeet.a.x, y: dimFeet.a.y },
+              { x: dimFeet.b.x, y: dimFeet.b.y }
+            ];
+          }
           return [
             { x: g.a[0], y: g.a[1] },  // 0: endpoint A
             { x: g.b[0], y: g.b[1] }   // 1: endpoint B
           ];
+        }
         // 0 = tail, last = head, everything between = a bend the user can
         // drag to re-route. Same order as `_arrowPath`, which is what lets
         // `_applyHandleDrag` map an index straight onto it.
@@ -30681,6 +31855,12 @@
       // the event, so without this a middle-press on one would start a
       // drag AND block the middle-drag pan from ever reaching Fresco.
       if (e.button != null && e.button !== 0) return;
+      // The dimension tool pressed on a measurement's end handle starts
+      // the next measurement of a string from that point; it does not
+      // drag the end. A measurement just drawn is still selected, so its
+      // handles sit exactly where the next one has to begin, and they
+      // swallowed the press. The ends are adjusted with the cursor.
+      if (this._handlePressDraws(shape) && this._passPressToCanvas(handleEl, e)) return;
       e.preventDefault();
       e.stopPropagation();
       try { handleEl.setPointerCapture(e.pointerId); } catch (_) {}
@@ -30935,7 +32115,11 @@
       guides.forEach(function(g, i) {
         var el = self._snapGuideEls[i];
         var a, b;
-        if (g.axis === "v") {
+        if (g.a && g.b) {
+          // A free segment (a slanted run of dimension lines).
+          a = self._imageToContainer(g.a);
+          b = self._imageToContainer(g.b);
+        } else if (g.axis === "v") {
           a = self._imageToContainer({ x: g.at, y: g.from });
           b = self._imageToContainer({ x: g.at, y: g.to });
         } else {
@@ -31413,7 +32597,12 @@
           // safe (no need for the delta math callouts use). Shared
           // between dimension + line — same two-endpoint geometry.
           var dimGeom = startGeom;
-          if (idx === 0) {
+          // A measured point joins a neighbouring measurement's.
+          if (shape.kind === "dimension") pt = this._dimPointMagnet(shape, pt);
+          var dimOut = this._dimEndDrag(shape, startGeom, idx, pt);
+          if (dimOut) {
+            shape.geometry = dimOut;
+          } else if (idx === 0) {
             shape.geometry = { a: [pt.x, pt.y], b: [dimGeom.b[0], dimGeom.b[1]] };
           } else if (idx === 1) {
             shape.geometry = { a: [dimGeom.a[0], dimGeom.a[1]], b: [pt.x, pt.y] };

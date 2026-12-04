@@ -187,7 +187,7 @@ for (const [fn, kind] of [
 {
   const body = src.slice(src.indexOf("    _finalizeShape: function"),
                          src.indexOf("\n    },", src.indexOf("    _finalizeShape: function")));
-  assert.ok(body.includes("var style = this._styleForNewShape(kind);"),
+  assert.ok(body.includes("var style = styleOverride || this._styleForNewShape(kind);"),
     "finalize commits the same style the draft was drawn with");
   assert.ok(!body.includes("_currentMarkerStyle()") &&
               !body.includes("_lineParamsForNewShape()"),

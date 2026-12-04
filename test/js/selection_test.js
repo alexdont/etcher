@@ -10,9 +10,10 @@
 // entire visible effect). The second was `_finalizeShape` dropping back to
 // the cursor tool and stopping there.
 //
-// Now: selection paints a blue outline via stacked drop-shadow filters and
-// never touches the shape's own stroke, and `_finalizeShape` enters edit
-// mode on the shape it just created.
+// Now: selection never touches the shape's own stroke (and, since the blue
+// outline went too, puts nothing around it either — handles and the name tag
+// say it), and `_finalizeShape` enters edit mode on the shape it just
+// created.
 //
 //   node test/js/selection_test.js
 
@@ -54,8 +55,8 @@ function ruleFor(selector) {
 
 for (const state of [".etcher-shape.is-selected", ".etcher-shape.is-editing",
                      ".etcher-shape.is-multi-selected", ".etcher-shape.is-hovered"]) {
+  // Some of these have no rule left at all, which restyles nothing.
   const body = ruleFor(state);
-  assert.ok(body.length, `no rule found for ${state}`);
   assert.ok(!/stroke-dasharray/.test(body),
     `${state} forces a dash pattern — selecting a solid line will appear to change it to a dashed one`);
   // The orange recolor was dead code (inline styles win), but dead code that
@@ -64,140 +65,56 @@ for (const state of [".etcher-shape.is-selected", ".etcher-shape.is-editing",
     `${state} overrides the shape's own paint (stroke/fill)`);
 }
 
-// ── ...it outlines the vector in blue instead ───────────────────────────────
+// ── ...and it puts no outline or glow on it either ──────────────────────────
 
-for (const state of [".etcher-shape.is-selected", ".etcher-shape.is-editing",
-                     ".etcher-shape.is-multi-selected"]) {
-  const body = ruleFor(state);
-  assert.ok(/drop-shadow\([^)]*#3b82f6\)/.test(body),
-    `${state} has no blue outline — selection would be invisible on the shape body`);
-}
-assert.ok(/drop-shadow/.test(ruleFor(".etcher-shape.is-hovered")),
-  "hover lost its glow — with the old fill/stroke overrides gone it needs the filter to show at all");
-
-// ── filled shapes get the silhouette ring, not the drop-shadow stack ────────
-
-// A drop-shadow paints BEHIND the element, and a semi-transparent fill lets
-// it show through — selecting a red shape visibly tinted its body toward
-// blue. The fillable element types must use the silhouette filter, which
-// draws the ring strictly outside the shape and never touches the interior.
-for (const tag of ["rect", "circle", "polygon"]) {
-  for (const state of ["is-selected", "is-editing", "is-multi-selected"]) {
-    assert.ok(/url\(#etcher-selection-outline\)/.test(ruleFor(`${tag}.etcher-shape.${state}`)),
-      `${tag}.${state} is back on drop-shadows — its translucent fill will tint blue when selected`);
-  }
-  assert.ok(/url\(#etcher-hover-outline\)/.test(ruleFor(`${tag}.etcher-shape.is-hovered`)),
-    `${tag} hover is back on the glow — its translucent fill will tint blue on hover`);
-}
-// Freehand paths are fillable too; markers are not and stay on the cheap
-// drop-shadows via :not.
-assert.ok(
-  /url\(#etcher-selection-outline\)/.test(ruleFor("path.etcher-shape.is-selected:not(.etcher-marker)")),
-  "a selected freehand path must use the silhouette ring — a lassoed fill tints blue otherwise");
-
-// ── the referenced filters actually exist, shaped to do that job ────────────
-
-// `filter: url(#missing)` doesn't degrade — Chrome stops rendering the
-// element entirely — so the defs the CSS points at must be created, in a
-// holder that never gets torn down with an overlay.
-{
-  const fnStart = src.indexOf("  function ensureSelectionFilters() {");
-  assert.notStrictEqual(fnStart, -1, "ensureSelectionFilters is gone");
-  const fnEnd = src.indexOf("\n  }", fnStart);
-  const fnSrc = src.slice(fnStart, fnEnd + "\n  }".length);
-
-  // Drive it with a recording DOM.
-  function node(tag, attrs) {
-    return {
-      tag, attrs: attrs || {}, children: [], style: {},
-      appendChild(c) { this.children.push(c); return c; },
-      setAttribute(k, v) { this.attrs[k] = v; }
-    };
-  }
-  global.svgEl = (tag, attrs) => node(tag, attrs);
-  const body = node("body");
-  global.document = {
-    getElementById: () => null,
-    body
-  };
-  eval("(" + fnSrc.replace("function ensureSelectionFilters", "function") + ")")();
-
-  assert.strictEqual(body.children.length, 1, "the filter holder was not appended to <body>");
-  const holder = body.children[0];
-  assert.strictEqual(holder.attrs.id, "etcher-selection-filters");
-  const defs = holder.children[0];
-  const ids = defs.children.map((f) => f.attrs.id);
-  assert.deepStrictEqual(ids, ["etcher-selection-outline", "etcher-hover-outline"],
-    `the CSS references filters that are not defined, got ${JSON.stringify(ids)}`);
-
-  // The graph that keeps the interior clean: saturate the alpha so a
-  // translucent fill counts as solid body, dilate, subtract the original
-  // (operator OUT — the band lies strictly outside), flood blue into the
-  // band, merge under the untouched source.
-  const f = defs.children[0];
-  const kinds = f.children.map((p) => p.tag);
-  assert.deepStrictEqual(
-    kinds,
-    ["feComponentTransfer", "feMorphology", "feComposite", "feFlood", "feComposite", "feMerge"],
-    `unexpected filter graph: ${JSON.stringify(kinds)}`);
-  assert.strictEqual(f.children[0].children[0].attrs.slope, "255",
-    "the alpha saturation is gone — a semi fill's silhouette will be translucent and the ring will bleed inside");
-  assert.strictEqual(f.children[2].attrs.operator, "out",
-    "the band must be composited OUT of the shape — anything else paints inside the fill");
-  assert.strictEqual(f.children[3].attrs["flood-color"], "#3b82f6");
-  const mergeIns = f.children[5].children.map((m) => m.attrs.in);
-  assert.deepStrictEqual(mergeIns, ["ring", "SourceGraphic"],
-    "the source must merge OVER the ring, or the ring paints across the shape");
-
-  // And injectStyles is what calls it, so the defs exist wherever the CSS does.
-  const inject = src.slice(src.indexOf("  function injectStyles() {"),
-    src.indexOf("var css = ["));
-  assert.ok(inject.includes("ensureSelectionFilters();"),
-    "injectStyles no longer creates the filters the CSS references — selected filled shapes will vanish");
-
-  delete global.document;
-  delete global.svgEl;
-}
-
-// ── the states that opt out of the filter still do ──────────────────────────
-
-// Images: the drop-shadow lands outside the box where the corner clip-path
-// removes it; they get a real ring element instead. Text: selection already
-// shows on the bbox stroke, and outlining every glyph reads as bolding.
-for (const prefix of ["image.etcher-shape", ".etcher-shape.etcher-text"]) {
-  for (const state of ["is-selected", "is-editing", "is-multi-selected", "is-hovered"]) {
-    assert.ok(/filter\s*:\s*none/.test(ruleFor(`${prefix}.${state}`)),
-      `${prefix}.${state} no longer opts out of the outline filter`);
+// Selection used to be a blue outline built from filters on the shape's own
+// pixels (stacked drop-shadows, and a silhouette ring for the fillable
+// kinds), with a softer one on hover. On a translucent shape it did not stay
+// outside it: a line at 25% opacity went blue when clicked. A selected shape
+// is told by its handles and name tag, a group by its frame.
+const SHAPE_STATES = ["is-selected", "is-editing", "is-multi-selected", "is-hovered"];
+for (const tag of ["", "rect", "circle", "polygon", "image"]) {
+  for (const state of SHAPE_STATES) {
+    const body = ruleFor(`${tag}.etcher-shape.${state}`);
+    assert.ok(!/filter\s*:\s*(?!none)/.test(body),
+      `${tag}.etcher-shape.${state} is filtered again — the glow is back`);
   }
 }
+for (const sel of ["path.etcher-shape.is-selected:not(.etcher-marker)",
+                   "polyline.etcher-shape.is-hovered:not(.etcher-marker)"]) {
+  assert.strictEqual(ruleFor(sel), "", `${sel} has a rule of its own again`);
+}
+for (const child of ["line", "circle"]) {
+  for (const state of SHAPE_STATES) {
+    assert.strictEqual(ruleFor(`.etcher-shape.etcher-callout.${state} ${child}`), "",
+      `a ${state} callout's ${child} is outlined again`);
+  }
+}
+assert.ok(!/etcher-selection-outline|etcher-hover-outline/.test(src),
+  "the outline filters are referenced again");
+// Nothing in the stylesheet may point a shape state at a filter.
+assert.ok(!/\.etcher-shape[^{]*\.is-(selected|editing|multi-selected|hovered)[^{]*\{[^}]*drop-shadow/.test(css),
+  "a shape state carries a drop-shadow again");
 
-// The image ring speaks the same selection language as everything else.
-assert.ok(/#3b82f6/.test(ruleFor(".etcher-image-ring")),
-  "the image selection ring is not blue while every other selected shape is");
+// The rings that stood in for the outline (images, hatched shapes) are not
+// shown either.
+for (const ring of [".etcher-image-ring", ".etcher-hatch-outline"]) {
+  assert.ok(/display\s*:\s*none/.test(ruleFor(ring)), `${ring} is showing again`);
+}
 
-// The text bbox shows selection in the same blue, not the old dash — and
-// explicitly kills the hover dash, which shares specificity and otherwise
-// leaves a just-clicked box rendering blue-dashed while the cursor is
-// still over it.
+// The reveal pulse (`handle.revealShape(uuid, { pulse: true })`) is a
+// different thing — a brief flash a host asks for — and stays.
+assert.ok(/etcher-shape-pulse/.test(css), "the reveal pulse went with the glow");
+
+// The text bbox shows selection in blue, not the old dash — and explicitly
+// kills the hover dash, which shares specificity and otherwise leaves a
+// just-clicked box rendering blue-dashed while the cursor is still over it.
 {
   const body = ruleFor(".etcher-text.is-selected .etcher-text-rect");
   assert.ok(/#3b82f6/.test(body) && !/stroke-dasharray:\s*5/.test(body),
     "a selected text box should carry a solid blue border, not a dash");
   assert.ok(/stroke-dasharray:\s*none/.test(body),
     "the selected text box no longer suppresses the hover dash — a just-clicked box renders blue-dashed");
-}
-
-// A selected callout's POINTING parts — leader, underline, anchor dot —
-// take the outline on the children, so the whole shape reads selected
-// while the glyphs (the reason for the etcher-text opt-out) stay clean.
-for (const child of ["line", "circle"]) {
-  for (const state of ["is-selected", "is-editing", "is-multi-selected"]) {
-    assert.ok(
-      /drop-shadow\([^)]*#3b82f6\)/.test(ruleFor(`.etcher-shape.etcher-callout.${state} ${child}`)),
-      `a ${state} callout's ${child} has no blue outline — the shape looks half-selected next to its blue box`);
-  }
-  assert.ok(/drop-shadow/.test(ruleFor(`.etcher-shape.etcher-callout.is-hovered ${child}`)),
-    `a hovered callout's ${child} has no glow`);
 }
 
 // ── what selection must NOT have broken ─────────────────────────────────────

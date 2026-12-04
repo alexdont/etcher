@@ -74,6 +74,7 @@ assert.ok(body("_renderExtraHandles").includes('if (shape.kind === "text" && thi
 {
   const labelRot = eval(body("_labelRot"));
   const lctx = Object.assign({}, ctx, { _labelRidesShaft: (k) => k === "arrow" || k === "dimension",
+    _labelFollowsLine: () => false,
     _isTextKind: (k) => k === "text" || k === "callout" });
   assert.strictEqual(labelRot.call(lctx, { kind: "rectangle", style: { rotation: 30 } }), 30, "a turned box's label turns as far");
   assert.strictEqual(labelRot.call(lctx, { kind: "polygon", style: { title_rotation: 50 } }), 50, "a point shape's label keeps the knob's turns");

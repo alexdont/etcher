@@ -40,6 +40,7 @@ function ladderCtx(state) {
       activeTool: null, selectedShapes: null,
       editingShape: null, editingTitleShape: null,
       _cancelDraft: () => calls.push("cancelDraft"),
+      _penActive: () => false,
       _selectTool: (k) => calls.push(["selectTool", k]),
       _exitEditMode: () => calls.push("exitEdit"),
       _exitTitleEditMode: () => calls.push("exitTitleEdit"),

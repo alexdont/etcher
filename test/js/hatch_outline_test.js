@@ -299,16 +299,16 @@ assert.strictEqual(isHatched({}), false, "a shape with no style is not hatched")
     "…and a live shape's outline is not swept out from under it");
 }
 
-// The stylesheet half: hatched shapes opt out of the ringing filter.
+// The stylesheet half. The ringing filter is gone from every shape (the
+// selection glow was removed), so there is nothing for a hatched shape to
+// opt out of, and the traced outline that stood in for it is not shown.
 {
-  const start = src.indexOf('".etcher-shape.etcher-hatched.is-multi-selected,"');
-  assert.notStrictEqual(start, -1, "no filter opt-out for hatched shapes");
+  assert.ok(!src.includes("etcher-selection-outline"), "the ringing filter is back");
+  const start = src.indexOf('".etcher-image-ring, .etcher-hatch-outline {"');
+  assert.notStrictEqual(start, -1, "no rule for the traced outline");
   const rule = src.slice(start, src.indexOf('"}"', start));
-  for (const state of ["is-multi-selected", "is-selected", "is-editing", "is-hovered"]) {
-    assert.ok(rule.includes(`.etcher-shape.etcher-hatched.${state}`),
-      `${state} still rings every hatch stripe`);
-  }
-  assert.ok(rule.includes("filter: none;"));
+  assert.ok(rule.includes("display: none;"), "the traced outline is showing again");
+  assert.ok(rule.includes("pointer-events: none;"), "and it must never be a hit target");
 }
 
 console.log("hatch outline: all checks passed");

@@ -248,8 +248,10 @@ assert.ok(
 // is gone completely and no more sidebar", then "now desktop is missing the
 // chevron or the sidebar".
 assert.ok(
-  src.includes("var wantsStyle = !!this.annotationMode;"),
-  "the panel asks whether anyone is annotating, not what they are holding"
+  src.includes("var wantsStyle = this._panelWanted();") &&
+    /_panelWanted: function\(\) \{\s+if \(!this\.annotationMode\) return false;\s+if \(this\.activeTool\) return true;/.test(src),
+  "the panel shows for every tool in hand, the grabber included; only the " +
+    "cursor with nothing in focus goes without (see measure_label_test)"
 );
 assert.ok(
   !src.includes("!(toolDef && toolDef.styleless)"),

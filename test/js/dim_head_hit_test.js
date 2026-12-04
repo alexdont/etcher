@@ -48,6 +48,7 @@ function board() {
     _shaftStrokePx: shaftStrokePx,
     _shaftHalfWidthImagePx: shaftHalf,
     _dimHeadExtentImagePx: headExtent,
+    _nearDimExtension: () => false,
     _markerScale: () => 1,
     _textDefaultBoxImagePx: () => 16,
   };

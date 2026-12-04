@@ -72,6 +72,7 @@ function board(over) {
     committed: [],
     calloutCommits: [],
     _isClickGesture: isClickGesture, _syncDraftHandles() {},
+    _dimPointMagnet: (s, pt) => pt, _syncDimMagnetDot() {}, _dimDraftChain() {}, _dimRowMagnet: (ds, a, p) => p,
     _isTooCloseToPlace: isTooClose,
     cancelled: 0,
     _cancelDraft() { this.cancelled++; this.draftState = null; this.draftCallout = null; },

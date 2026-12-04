@@ -4,6 +4,157 @@ All notable changes to **Etcher** are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **A measurement's value takes the middle of its line** when slid to
+  within 10 screen px of it; a tick marks the middle while the value is
+  dragged.
+- **Clicking away from a focused label only lets go of it.** With a
+  drawing tool in hand, the click that put down a label left in focus (a
+  measurement's value just dragged, say) also started a new shape; it is
+  now held like the click that deselects a shape, and draws only if it
+  becomes a drag.
+- **A measurement's number in focus keeps the line's settings.** Clicking
+  or typing the value of a measurement used to empty the style panel down
+  to "Pos"; thickness, dash and opacity now stay and act on the
+  measurement, as they do when its line is clicked.
+  And the line, arrow and dimension tools and the laser measure no longer
+  offer a fill button: what they draw has nothing to fill.
+- **Measurements line up into strings, as on a plan.** A dimension line
+  dragged to within 10 screen px of the line of another measurement running
+  the same way is pulled exactly into line with it, a guide showing what it
+  lined up with. A measured point drawn or dragged to within the same reach
+  of another measurement's measured point lands on it, so the two share
+  that point and, stood off, an extension line. With the dimension tool, a
+  press on an existing measurement's measured point starts the next one
+  there instead of grabbing the first, also when that measurement is still
+  selected and the press lands on its end handle (with the dimension tool,
+  end handles no longer drag; the cursor adjusts them). A ring marks the
+  point a measurement being drawn has taken hold of, and with the dimension
+  tool in hand the same ring shows under the pointer before the press,
+  wherever a press would take hold.
+  The arrow tips of a stood-off measurement take hold as well: one begun
+  (or ended) there and drawn along the row is held to the row and born
+  stood off by the same amount, so it carries the string on and shares the
+  neighbour's extension line; drawn away from the row it is a plain
+  measurement from that tip.
+  Anywhere along an extension line takes hold too: a measurement begun
+  there shares that extension line and stands off as far as that spot is
+  from the measured point, a second row inside the first.
+- **A measurement's line can stand off from what it measures**, as a
+  dimension does on a plan. Dragging the value along its line slides it as
+  before; dragging it across the line takes the line, its arrows and the
+  value with it, while the measured points stay put, and two extension
+  lines run from them to just past the line. Dragged back near them, the
+  line drops onto its points again. `geometry.a` / `b` remain the ends of
+  the drawn line; `metadata.standoff` (image px, positive to the right of
+  a -> b) says how far it stands from the measured points. A shape without
+  it is drawn exactly as it was. Selected, a stood-off measurement is held
+  by its measured points (the feet of the extension lines), and dragging
+  one re-places that point while the line keeps its distance.
+  The extension lines take the measurement's own thickness, opacity, dash
+  and colour.
+  Its box (what a marquee selects by, the group box, the transform frame)
+  reaches down the extension lines to the measured points.
+  Resized with the selection frame, the measured points scale with the
+  line, so the extension lines lengthen, shorten or change side with it.
+  The arrows stop on the extension lines, the value stays between them,
+  and the extension lines select and drag the measurement like its line.
+  `Etcher.Raster` draws the extension lines too. An arrow's label still
+  only slides.
+- **A measurement's value can be set clear of its line and turned with it.**
+  With a measurement selected (or the dimension tool in hand, for the next
+  one) the style panel has a "Pos" button: on the line as before, above
+  it, or under it; and upright as before, or running along the line. Off the
+  line, the line is drawn whole and the words sit at the line's side of
+  their box, so a row of digits is not held off by room left for tails.
+  Kept on the shape as `style.title_place`
+  (`"above"` / `"below"`) and `style.title_follow` (`"line"`); a shape
+  without them is drawn exactly as it was. `Etcher.Raster` places the value
+  above or below too, but always draws it upright.
+
+### Changed
+
+- **Under the cursor with nothing selected, the style panel is not shown.**
+  The cursor draws nothing, so there was nothing for the colours and
+  settings to act on. Clicking a shape, or picking any drawing tool, brings
+  the panel back. The grabber keeps the panel, as before.
+- **A hovered or selected shape is marked by a thin blue line along its own
+  lines,** the way Affinity marks one: down the middle of a stroke, round the
+  edge of a rectangle. It is a separate element drawn over the shape and
+  under its handle dots, so it tints nothing (the glow it replaces was a
+  filter on the shape). A picture or a video gets a thin blue box; text keeps
+  its own frame. Box-selected shapes each get their line, inside the group's
+  frame.
+- **A multi-corner line selected on its own has no frame around it:** it is
+  moved by the dot on each corner, like a two-point line. Marker strokes and
+  drawn curves keep the frame, and so does any group.
+- **The box that previews a box selection is the selection blue,** the same
+  line as the frame it becomes on release. It was a white dashed border
+  between two dark hairlines.
+- **Handle dots are blue, not the shape's colour.** A red line's red dots
+  read as part of the drawing. Point text keeps its black handles and a text
+  box its text-coloured ones. The dots are filled white at rest, under the
+  pointer and while dragged; the tint they took on hover, and the shading on
+  a freehand path's corner anchors, are gone.
+- **Handle dots are smaller at rest** (3.5px radius, was 5, with a thinner
+  ring) and grow further under the pointer, to about the size they grew to
+  before. They covered the ends of the thin lines they belong to.
+- **The line tool draws like a pen.** After the first click every further
+  click sets a corner and the line carries on from it, instead of the second
+  click ending it. A right click, Enter, Escape or a second click on the
+  corner just set ends the line. Press-drag-release still draws one straight
+  line in a single gesture. A line of two corners is saved as the `line` it
+  always was; one with more is saved as a `freehand` of corner nodes, unfilled
+  and in the line tool's style, so no new geometry is introduced.
+- **Multi-corner lines and freehand strokes have round ends and corners**
+  on the canvas, as baked images already drew them.
+- **Lines have round ends,** like marker strokes and the arrow's shaft.
+  They were cut square. `Etcher.Raster` bakes them the same way, and the
+  SVG it writes now rounds the ends of every stroke it draws as a polyline.
+- **No blue glow around a shape on hover or selection.** A selected shape
+  is told by its handles and name tag, a group by its frame. The glow was
+  built from the shape's own pixels and did not stay outside a translucent
+  one: a line at 25% opacity went blue when clicked, so its real colour
+  could not be judged while it was selected. The rings that stood in for
+  the glow around images and hatched shapes are not shown either. The
+  brief flash of `revealShape(uuid, { pulse: true })` is unchanged.
+- **The colour picker closes once a colour is chosen.** Clicking one of the
+  preset colours in it sets the slot and closes it, and so does letting go
+  of the colour ring. It used to stay open over the drawing until a click
+  somewhere else. The lightness slider under the ring leaves it open, so a
+  colour can be made lighter or darker first and the ring then turned to
+  finish.
+
+### Fixed
+
+- **A shape's dots follow it on every move.** Box-select one shape, move it,
+  then move it again: the second move left its dots where the drag started.
+  After the first move the shape is both selected and showing its dots, and
+  the group move it then went through did not carry them.
+- **The selection frame keeps the angle it was turned to.** Turning a group
+  (or a single stroke) with the knob used to leave the frame upright again on
+  release, a new and bigger box around shapes that had not changed. It now
+  stays turned, tight around the shapes, through further turns, scaling,
+  moving and reselecting the same shapes; undoing the turn puts it upright
+  again. A turned frame scales evenly only (Shift's per-axis scaling would
+  shear shapes that are not square to it).
+- **On touch, the dots on a freehand path or a multi-corner line are easy to
+  take again.** Each corner carries two hidden curve dots, and their grab
+  zones were left live and unplaced, all on one spot; sizing zones against
+  their nearest neighbour then shrank every zone on the path to the 8px
+  minimum. Hidden dots now hide their zones and are left out of the sizing,
+  so a corner gets the full 22px zone. On a touch screen the dots also rest
+  larger (about 13px across) and swell while held.
+- **The opacity slider in the style panel can be dragged with a drawing
+  tool armed.** Its pop-up closed at the first move of the slider, and the
+  same went for the other pop-ups under the panel's buttons (line type,
+  fill, corners) on their first change. Saving the tool's style re-applied
+  the panel's size, which closed any open pop-up; it now closes only when
+  the size changes.
+
 ## [0.29.4] — 2026-12-02
 
 ### Changed

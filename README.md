@@ -323,7 +323,7 @@ Two optional hooks for persisting per-user toolbar defaults (Etcher stores nothi
 | `freehand`  | `%{"points" => [[x1, y1], [x2, y2], ...]}` |
 | `callout`   | `%{"anchor" => [x, y], "text_box" => %{"x" => x, "y" => y, "w" => w, "h" => h}}` |
 | `text`      | `%{"x" => x, "y" => y, "w" => w, "h" => h}` |
-| `dimension` | `%{"a" => [x, y], "b" => [x, y]}` (label lives in `metadata.title` / `metadata.title_offset`) |
+| `dimension` | `%{"a" => [x, y], "b" => [x, y]}` (label lives in `metadata.title` / `metadata.title_offset`; `metadata.standoff` when the line stands off from the points it measures) |
 | `line`      | `%{"a" => [x, y], "b" => [x, y]}` (title lives in `metadata.title`, rendered as a sibling label) |
 | `image`     | `%{"x" => x, "y" => y, "w" => w, "h" => h, "href" => href}` (see [Images](#images)) |
 | `audio`     | `%{"x" => x, "y" => y, "w" => w, "h" => h, "href" => href, "title" => title, "duration" => secs}` (see [Media](#media)) |

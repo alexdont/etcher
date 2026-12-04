@@ -86,6 +86,7 @@ function board() {
     // The margin's floor is measured from the EDGE of the line, so the
     // renderer asks how thick this shape's line actually is.
     _renderedStrokePx: (s) => ((s && s.style && s.style.width) || 2),
+    _labelPlace: () => "on",
   };
 }
 

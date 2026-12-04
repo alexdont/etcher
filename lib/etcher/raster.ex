@@ -209,8 +209,8 @@ defmodule Etcher.Raster do
       paint = %{color: color, fill: fill_opacity(kind, style)}
 
       shape =
-        kind
-        |> shape_primitives(geometry, label_title(ann))
+        (dimension_extensions(kind, geometry, get(ann, "metadata") || %{}) ++
+           shape_primitives(kind, geometry, label_title(ann)))
         |> Enum.map(&{&1, paint})
 
       label =
@@ -333,7 +333,16 @@ defmodule Etcher.Raster do
     end
   end
 
-  defp shape_primitives("line", g), do: ab_line(g)
+  # A line's ends are round on the canvas (like a marker stroke), and of the
+  # primitives only a polyline is baked with round caps, so that is what a
+  # line is drawn as. The dimension's shaft stays a plain line: its ends sit
+  # under the arrowheads.
+  defp shape_primitives("line", g) do
+    case ab_line(g) do
+      [{:line, x1, y1, x2, y2}] -> [{:polyline, [{x1, y1}, {x2, y2}]}]
+      other -> other
+    end
+  end
 
   # A dimension is a measurement, and what makes it read as one rather than
   # as a plain rule is the pair of V-heads facing outward at its ends — the
@@ -377,6 +386,28 @@ defmodule Etcher.Raster do
 
   # callout/text/eraser/unknown/malformed → nothing
   defp shape_primitives(_kind, _geometry), do: []
+
+  # A measurement whose line stands off from what it measures
+  # (`metadata.standoff`, image px, positive to the right of a->b): `a` and
+  # `b` are the ends of the drawn line, and the measured points are those
+  # ends stepped back across it by the standoff. Two extension lines run
+  # from the measured points to a little past the line, as on the canvas.
+  defp dimension_extensions("dimension", g, meta) do
+    with off when is_number(off) and off != 0 <- get(meta, "standoff"),
+         [{:line, x1, y1, x2, y2}] <- ab_line(g),
+         len when len > 0 <- :math.sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)) do
+      {nx, ny} = {-(y2 - y1) / len, (x2 - x1) / len}
+      over = if off > 0, do: @arrow_head_len * 0.6, else: -@arrow_head_len * 0.6
+
+      for {x, y} <- [{x1, y1}, {x2, y2}] do
+        {:line, num(x - nx * off), num(y - ny * off), num(x + nx * over), num(y + ny * over)}
+      end
+    else
+      _ -> []
+    end
+  end
+
+  defp dimension_extensions(_kind, _g, _meta), do: []
 
   defp rect(%{} = g) do
     with_keys(g, ["x", "y", "w", "h"], fn x, y, w, h -> [{:rect, x, y, w, h}] end)
@@ -541,7 +572,8 @@ defmodule Etcher.Raster do
     do: ~s(<polygon points="#{svg_points(points)}" #{paint(paint, sw)}/>)
 
   defp svg_element({:polyline, points}, paint, sw),
-    do: ~s(<polyline points="#{svg_points(points)}" #{paint(paint, sw)}/>)
+    do:
+      ~s(<polyline points="#{svg_points(points)}" stroke-linecap="round" stroke-linejoin="round" #{paint(paint, sw)}/>)
 
   defp svg_element({:dot, x, y}, %{color: color}, sw),
     do: ~s(<circle cx="#{x}" cy="#{y}" r="#{dot_radius(sw)}" fill="#{color}" stroke="none"/>)
@@ -581,7 +613,9 @@ defmodule Etcher.Raster do
     meta = get(ann, "metadata") || %{}
 
     if title && kind not in ["text", "callout"] do
-      case label_box(kind, g, meta, base, title, label_font_px(ann, base)) do
+      style = get(ann, "style") || %{}
+
+      case label_box(kind, g, meta, style, base, title, label_font_px(ann, base)) do
         {x, y, w, h} -> [{:label, num(x), num(y), num(w), num(h), title}]
         nil -> []
       end
@@ -602,7 +636,7 @@ defmodule Etcher.Raster do
     end
   end
 
-  defp label_box(kind, g, meta, base, title, fs) do
+  defp label_box(kind, g, meta, style, base, title, fs) do
     {w, h} =
       case get(meta, "title_box") do
         %{} = box ->
@@ -621,8 +655,12 @@ defmodule Etcher.Raster do
       # own stored position.
       kind in ["dimension", "arrow"] ->
         case shaft_point(kind, g, shaft_offset(meta)) do
-          {px, py} -> {px - w / 2, py - h / 2, w, h}
-          nil -> nil
+          {px, py} ->
+            {ox, oy} = shaft_label_step(kind, g, meta, style, w, h)
+            {px + ox - w / 2, py + oy - h / 2, w, h}
+
+          nil ->
+            nil
         end
 
       align = normalize_align(get(meta, "title_align")) ->
@@ -660,6 +698,42 @@ defmodule Etcher.Raster do
     case get(meta, "title_offset") do
       t when is_number(t) -> min(max(t, 0), 1)
       _ -> 0.5
+    end
+  end
+
+  # How far a riding label's middle steps off its line when the canvas has
+  # it set "above" or "below" (`style.title_place`). Above is the side that
+  # is up as you read along the line, as on the canvas. Labels are drawn
+  # upright here whatever `style.title_follow` says, so the step is always
+  # the upright box's reach across the line: the words clear it either way.
+  defp shaft_label_step(kind, g, meta, style, w, h) do
+    sign =
+      case get(style, "title_place") do
+        "above" -> 1
+        "below" -> -1
+        _ -> 0
+      end
+
+    t = shaft_offset(meta)
+
+    with true <- sign != 0,
+         {x0, y0} <- shaft_point(kind, g, max(0.0, t - 0.01)),
+         {x1, y1} <- shaft_point(kind, g, min(1.0, t + 0.01)),
+         true <- {x0, y0} != {x1, y1} do
+      deg = :math.atan2(y1 - y0, x1 - x0) * 180 / :math.pi()
+
+      deg =
+        cond do
+          deg >= 90 - 1.0e-6 -> deg - 180
+          deg < -90 - 1.0e-6 -> deg + 180
+          true -> deg
+        end
+
+      a = deg * :math.pi() / 180
+      reach = (w * abs(:math.sin(a)) + h * abs(:math.cos(a))) / 2 + h * 0.04
+      {:math.sin(a) * reach * sign, -:math.cos(a) * reach * sign}
+    else
+      _ -> {0, 0}
     end
   end
 

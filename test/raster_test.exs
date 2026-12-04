@@ -34,7 +34,8 @@ defmodule Etcher.RasterTest do
       assert Enum.any?(draws, &String.contains?(&1, "fill-opacity 0.18 ")) and
                Enum.any?(draws, &String.contains?(&1, "polyline 0,0 5,5"))
 
-      assert "line 0,0 10,10" in draws
+      # A line: a two-point polyline, for its round ends.
+      assert "stroke-linecap round stroke-linejoin round polyline 0,0 10,10" in draws
 
       # A dimension is its shaft plus a V at each end — that pair is what
       # tells it apart from a plain line at a glance.
@@ -140,7 +141,9 @@ defmodule Etcher.RasterTest do
     test "a line is still a bare line — the heads are the difference" do
       args = Raster.to_draw_args([shape("line", %{"a" => [0, 0], "b" => [100, 0]})])
       draws = for ["-draw", v] <- Enum.chunk_every(args, 2, 1), do: v
-      assert draws == ["line 0,0 100,0"]
+      # Drawn as a two-point polyline, the primitive that is baked with the
+      # round ends a line has on the canvas.
+      assert draws == ["stroke-linecap round stroke-linejoin round polyline 0,0 100,0"]
     end
 
     test "a degenerate dimension draws no spike in an arbitrary direction" do
@@ -184,6 +187,83 @@ defmodule Etcher.RasterTest do
       text = Enum.find(draws, &String.starts_with?(&1, "text "))
       [x] = Regex.run(~r/^text (\d+),/, text, capture: :all_but_first)
       assert String.to_integer(x) < 200
+    end
+
+    test "title_place sets it clear of the line, above or below" do
+      text_y = fn place ->
+        dim = %{
+          "kind" => "dimension",
+          "geometry" => %{"a" => [0, 500], "b" => [1000, 500]},
+          "metadata" => %{"title" => "7cm"},
+          "style" => if(place, do: %{"title_place" => place}, else: %{})
+        }
+
+        args = Raster.to_draw_args([dim], canvas_width: 1000, canvas_height: 1000)
+        draws = for ["-draw", v] <- Enum.chunk_every(args, 2, 1), do: v
+        text = Enum.find(draws, &String.starts_with?(&1, "text "))
+        [y] = Regex.run(~r/^text [\d.]+,([\d.]+)/, text, capture: :all_but_first)
+        {y, _} = Float.parse(y)
+        y
+      end
+
+      on = text_y.(nil)
+      above = text_y.("above")
+      below = text_y.("below")
+
+      # Half the label's height off the line, each way.
+      assert above < on - 5, "above is higher up: #{above} vs #{on}"
+      assert below > on + 5, "below is lower down: #{below} vs #{on}"
+      assert_in_delta on - above, below - on, 1.01
+      assert text_y.("sideways") == on, "an unknown value leaves it on the line"
+    end
+
+    test "standoff draws extension lines back to the measured points" do
+      lines = fn meta, g ->
+        dim = %{
+          "kind" => "dimension",
+          "geometry" => g,
+          "metadata" => Map.merge(%{"title" => "7cm"}, meta)
+        }
+
+        args = Raster.to_draw_args([dim], canvas_width: 1000, canvas_height: 1000)
+
+        for ["-draw", "line " <> v] <- Enum.chunk_every(args, 2, 1) do
+          [x1, y1, x2, y2] =
+            Regex.run(~r/^([-\d.]+),([-\d.]+) ([-\d.]+),([-\d.]+)/, v, capture: :all_but_first)
+            |> Enum.map(&elem(Float.parse(&1), 0))
+
+          {x1, y1, x2, y2}
+        end
+      end
+
+      # The drawn line is at y = 300; it stands 200 to the left of a->b
+      # (up the board), so what it measures is at y = 500.
+      level = %{"a" => [100, 300], "b" => [900, 300]}
+      plain = lines.(%{}, level)
+      out = lines.(%{"standoff" => -200}, level) -- plain
+
+      assert [{ax, ay, ax2, ay2}, {bx, by, bx2, by2}] = out
+      assert {ax, ay} == {100.0, 500.0}, "from the first measured point"
+      assert {bx, by} == {900.0, 500.0}, "and the second"
+      assert ax2 == 100.0 and bx2 == 900.0, "straight across to the line"
+      assert ay2 < 300 and ay2 > 270, "a little past it: #{ay2}"
+      assert by2 == ay2
+
+      # The other side, on a line running down the board.
+      down = %{"a" => [500, 100], "b" => [500, 900]}
+      [{x1, y1, x2, _}, _] = lines.(%{"standoff" => 150}, down) -- lines.(%{}, down)
+      assert {x1, y1} == {650.0, 100.0}, "its right is the board's left"
+      assert x2 < 500
+
+      # Nothing for none, and only a measurement has them.
+      assert lines.(%{"standoff" => 0}, level) == plain
+
+      arrow = fn meta ->
+        a = %{"kind" => "arrow", "geometry" => level, "metadata" => meta}
+        Raster.to_draw_args([a], canvas_width: 1000, canvas_height: 1000)
+      end
+
+      assert arrow.(%{"standoff" => -200}) == arrow.(%{})
     end
 
     test "title_align centres a label inside its shape" do

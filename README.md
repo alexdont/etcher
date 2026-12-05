@@ -38,7 +38,7 @@ Add `:fresco` (the viewer) and `:etcher` to your `mix.exs`:
 def deps do
   [
     {:fresco, "~> 0.5"},
-    {:etcher, "~> 0.30"}
+    {:etcher, "~> 0.31"}
   ]
 end
 ```

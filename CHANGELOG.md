@@ -6,6 +6,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.31.0] — 2026-12-05
+
 ### Added
 
 - **A row-of-dimensions tool (`:dimension_chain`), for several

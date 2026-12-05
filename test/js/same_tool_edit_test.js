@@ -154,9 +154,10 @@ function layerWith(tool, shape) {
     "which reads the note once and stands down");
 
   // Mid-polygon / mid-callout presses are vertex placements for the
-  // draft in flight — never grabs.
+  // draft in flight — never grabs. A chain of dimensions being picked is
+  // the same.
   assert.ok(
-    /if \(!this\.draftPolygon && !this\.draftCallout\) \{\s*var grab = this\._sameToolGrabTarget/.test(src),
+    /if \(!this\.draftPolygon && !this\.draftCallout && !this\.draftChain\) \{\s*var grab = this\._sameToolGrabTarget/.test(src),
     "a draft in flight owns every press");
 
   // A committed shape's handles stay live while its tool is armed; only

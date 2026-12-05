@@ -365,6 +365,14 @@ defmodule Etcher.Layer do
     the OS file picker or a host uploader (see `:image_source`). It is
     offered and on the bar by default; leave it out of `tools` to remove it.
 
+    `:dimension_chain` is not in the default list: several dimensions in
+    one go. Click the points to measure between, finish with a double-click
+    (or Enter, or a right click), then move the pointer to the side to pull
+    one straight row out and click to place it. It makes ordinary
+    `dimension` shapes, one per pair of neighbouring points, end to end;
+    where the points do not lie in a line their extension lines differ in
+    length (`metadata.standoff_b`).
+
     `:pointer` is the red pointer: while it is armed the user's position is
     drawn as a red dot with a trail and emitted as `etcher:pointer-moved`,
     for a host to relay to everyone else on the board. It draws nothing and

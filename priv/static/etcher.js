@@ -1380,6 +1380,9 @@
     // the architectural dimension-line annotation the tool draws (line
     // + 2 arrows + black label sliding along the shaft).
     dimension:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12 L19 12 M5 12 L8 9 M5 12 L8 15 M19 12 L16 9 M19 12 L16 15"/></svg>',
+    // A row of measurements standing off from the points they measure:
+    // three extension lines up to one dimension line.
+    dimension_chain:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8 L21 8 M3 5 L3 19 M12 5 L12 15 M21 5 L21 19 M3 8 L5.5 6 M3 8 L5.5 10 M21 8 L18.5 6 M21 8 L18.5 10"/><circle cx="3" cy="19" r="0.6"/><circle cx="12" cy="15" r="0.6"/><circle cx="21" cy="19" r="0.6"/></svg>',
     measure:  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4" width="10" height="16" rx="1.8"/><path d="M5.5 8h4M5.5 11h4"/><circle cx="7.5" cy="16" r="1"/><path class="etcher-bt" d="M15 8.75l6.5 6.5-3.25 3.25v-13l3.25 3.25-6.5 6.5"/></svg>',
     // Line — bare diagonal stroke. The line annotation is the
     // arrow-and-label-free sibling of dimension: same two-endpoint
@@ -3780,6 +3783,10 @@
   var SHAFT_LABEL_GAP_SCALE = 0.25;
   // How near its measured points, in screen px, a dragged dimension line
   // drops back onto them (see `_dragShaftLabel`).
+  // Points whose first and last lie within this many degrees of level or
+  // upright get a level or upright row from the chain tool; steeper than
+  // that, the row runs along them.
+  var CHAIN_AXIS_DEG = 15;
   var DIM_STANDOFF_SNAP_PX = 14;
   // How near, in screen px, a dragged dimension line or measured point
   // comes to another measurement's before it is pulled into line with it
@@ -3811,6 +3818,13 @@
     // (`text` + `style.box: "fixed"`), so every consumer stores it today.
     textbox:   { icon: ICONS.textbox,   title: "Text box (a fixed box; the text wraps and sizes inside it)" },
     dimension: { icon: ICONS.dimension, title: "Dimension (line with arrows + slidable label)" },
+    // Several measurements in one go: click the points, finish with a
+    // double-click or Enter, then pull the row out to the side. Offered
+    // only when a host lists it.
+    dimension_chain: {
+      icon: ICONS.dimension_chain,
+      title: "Row of dimensions (click the points, double-click to finish, then pull the row out)"
+    },
     line:      { icon: ICONS.line,      title: "Line" },
     // Distinct from `dimension`, which is a MEASUREMENT: two heads and a
     // label it drops you into writing. This one points — one head, no
@@ -5507,7 +5521,7 @@
         // are ignored — all vertices must share one image's natural-
         // pixel space. ESC clears the draft if the user wants to
         // restart on a different page.
-        if (self.draftPolygon || self.draftCallout) {
+        if (self.draftPolygon || self.draftCallout || self.draftChain) {
           if (!self._stripActiveDraw) return;
           if (pt.imageIdx !== self._stripActiveDraw.imageIdx) return;
         } else {
@@ -5588,7 +5602,7 @@
         // Keep the per-image lock alive during multi-click polygon /
         // callout flows. Clear once the draft is gone (commit / cancel
         // both clear draftPolygon / draftCallout / draftState).
-        if (self._stripActiveDraw && !self.draftPolygon &&
+        if (self._stripActiveDraw && !self.draftPolygon && !self.draftChain &&
             !self.draftCallout && !self.draftState) {
           try { container.releasePointerCapture(e.pointerId); } catch (_) {}
           self._stripActiveDraw = null;
@@ -5824,6 +5838,14 @@
         if (e.key === "Enter" && self._penActive()) {
           e.preventDefault();
           self._penFinish();
+          return;
+        }
+
+        // Enter ends the picking of a chain's points, and then places the
+        // row where it is being shown.
+        if (e.key === "Enter" && self.draftChain) {
+          e.preventDefault();
+          self._chainAdvance();
           return;
         }
 
@@ -6529,6 +6551,13 @@
           e.preventDefault();
           e.stopPropagation();
           self._penFinish();
+          return;
+        }
+        // Likewise for a chain of dimensions still taking points.
+        if (self.draftChain && self.draftChain.phase === "points") {
+          e.preventDefault();
+          e.stopPropagation();
+          self._chainAdvance();
           return;
         }
         var t = e.target;
@@ -9700,20 +9729,45 @@
       return typeof v === "number" && isFinite(v) ? v : 0;
     },
 
+    // The standoff at each end, [at a, at b]. They are the same unless the
+    // measurement carries `metadata.standoff_b`, the standoff at `b` on its
+    // own: a measurement in a straight row (see the chain tool) whose two
+    // points do not lie the same distance from the row, so its extension
+    // lines differ in length and its line is not parallel to its points.
+    // `standoff` is then the one at `a`.
+    _dimOffs: function(shape) {
+      var a = this._dimStandoff(shape);
+      var b = shape && shape.kind === "dimension" && shape.metadata && shape.metadata.standoff_b;
+      return [a, typeof b === "number" && isFinite(b) ? b : a];
+    },
+
+    // Whether a measurement's line stands off from either of its points.
+    _dimStoodOff: function(shape) {
+      var o = this._dimOffs(shape);
+      return !!(o[0] || o[1]);
+    },
+
+    // Whether a measurement is one of a row: its line holds its direction
+    // and each end keeps its own standoff.
+    _dimIsRow: function(shape) {
+      var b = shape && shape.kind === "dimension" && shape.metadata && shape.metadata.standoff_b;
+      return typeof b === "number" && isFinite(b);
+    },
+
     // The two points a stood-off measurement measures (image px), and the
     // unit normal its line stands off along. Null when it lies on them, or
     // has no length.
     _dimMeasured: function(shape, geom) {
-      var off = this._dimStandoff(shape);
+      var offs = this._dimOffs(shape);
       var g = geom || (shape && shape.geometry);
-      if (!off || !g || !g.a || !g.b) return null;
+      if ((!offs[0] && !offs[1]) || !g || !g.a || !g.b) return null;
       var dx = g.b[0] - g.a[0], dy = g.b[1] - g.a[1];
       var len = Math.hypot(dx, dy);
       if (!(len > 0)) return null;
       var nx = -dy / len, ny = dx / len;
       return {
-        a: { x: g.a[0] - nx * off, y: g.a[1] - ny * off },
-        b: { x: g.b[0] - nx * off, y: g.b[1] - ny * off },
+        a: { x: g.a[0] - nx * offs[0], y: g.a[1] - ny * offs[0] },
+        b: { x: g.b[0] - nx * offs[1], y: g.b[1] - ny * offs[1] },
         nx: nx, ny: ny
       };
     },
@@ -9741,15 +9795,293 @@
       });
     },
 
+    // ---- Measurements joined in a row --------------------------------------
+    //
+    // Two measurements whose lines run the same way and meet end to end are
+    // joined there: one extension line serves both, as in a string of
+    // dimensions on a plan. Nothing is stored about it; it is read off
+    // where they are. Moving the place they meet (by the extension line,
+    // or by the point under it) moves it for both, and pulling one out by
+    // its value takes the whole row.
+
+    // The measurements joined to `shape` at one end of its line (0 = a,
+    // 1 = b; `geom` to read it from a geometry other than its own): each
+    // as { shape, end }. Locked ones are not joined: they do not move.
+    _dimLinked: function(shape, end, geom) {
+      var g = geom || shape.geometry;
+      var out = [];
+      if (!g || !g.a || !g.b) return out;
+      var tip = end ? g.b : g.a;
+      var dx = g.b[0] - g.a[0], dy = g.b[1] - g.a[1];
+      var len = Math.hypot(dx, dy);
+      if (!(len > 0)) return out;
+      this._dimNeighbours(shape).forEach(function(o) {
+        if (o.readonly) return;
+        var og = o.geometry;
+        var ox = og.b[0] - og.a[0], oy = og.b[1] - og.a[1];
+        var ol = Math.hypot(ox, oy);
+        if (!(ol > 0)) return;
+        if (Math.abs(dx * oy - dy * ox) / (len * ol) > 0.05) return;
+        for (var k = 0; k < 2; k++) {
+          var q = k ? og.b : og.a;
+          if (Math.hypot(q[0] - tip[0], q[1] - tip[1]) <= 0.5) { out.push({ shape: o, end: k }); return; }
+        }
+      });
+      return out;
+    },
+
+    // Every other measurement of the row `shape` is in, through however
+    // many joins.
+    _dimRowOf: function(shape) {
+      var seen = [shape], queue = [shape];
+      while (queue.length) {
+        var cur = queue.shift();
+        for (var end = 0; end < 2; end++) {
+          var linked = this._dimLinked(cur, end);
+          for (var i = 0; i < linked.length; i++) {
+            if (seen.indexOf(linked[i].shape) !== -1) continue;
+            seen.push(linked[i].shape);
+            queue.push(linked[i].shape);
+          }
+        }
+      }
+      return seen.slice(1);
+    },
+
+    // A measurement's value is about to pull its line out: note the rest
+    // of its row, to go with it. Once per drag (`_dimFollowEnd` closes it).
+    _dimRowBegin: function(shape) {
+      var f = this._dimFollow;
+      if (f && f.kind === "row" && f.owner === shape) return;
+      this._dimFollow = null;
+      var self = this;
+      var others = this._dimRowOf(shape);
+      this._dimFollow = {
+        kind: "row",
+        owner: shape,
+        skip: others,
+        parts: others.map(function(o) { return { shape: o, before: self._snapshotShape(o) }; })
+      };
+    },
+
+    // The line of `shape` has just stepped (dx, dy) across itself: the rest
+    // of its row steps with it, each keeping its own points.
+    _dimRowApply: function(shape, dx, dy) {
+      var f = this._dimFollow;
+      if (!f || f.kind !== "row" || f.owner !== shape || (!dx && !dy)) return;
+      var self = this;
+      f.parts.forEach(function(p) {
+        var o = p.shape, g = o.geometry;
+        var ex = g.b[0] - g.a[0], ey = g.b[1] - g.a[1];
+        var el = Math.hypot(ex, ey);
+        if (!(el > 0)) return;
+        var d = dx * (-ey / el) + dy * (ex / el);
+        var offs = self._dimOffs(o), row = self._dimIsRow(o);
+        var meta = Object.assign({}, o.metadata || {});
+        var na = offs[0] + d;
+        if (Math.abs(na) < 1e-9) na = 0;
+        if (na) meta.standoff = na;
+        else delete meta.standoff;
+        if (row) meta.standoff_b = offs[1] + d;
+        o.geometry = Object.assign({}, g, {
+          a: [g.a[0] + dx, g.a[1] + dy],
+          b: [g.b[0] + dx, g.b[1] + dy]
+        });
+        o.metadata = meta;
+        p.moved = true;
+        try { self._renderShape(o); } catch (_) {}
+      });
+    },
+
+    // One end of a measurement's line is about to slide along the line
+    // (`startGeom` is the geometry it starts from): note the measurements
+    // joined there, and how far it can go before any of them would be
+    // turned inside out. Once per drag.
+    _dimEndBegin: function(shape, end, startGeom) {
+      var f = this._dimFollow;
+      if (f && f.kind === "end" && f.owner === shape && f.end === end) return;
+      this._dimFollow = null;
+      var g = startGeom || shape.geometry;
+      if (!g || !g.a || !g.b) return;
+      var tip = end ? g.b : g.a, other = end ? g.a : g.b;
+      var dx = g.b[0] - g.a[0], dy = g.b[1] - g.a[1];
+      var len = Math.hypot(dx, dy);
+      if (!(len > 0)) return;
+      var ux = dx / len, uy = dy / len;
+      var self = this;
+      var lo = -Infinity, hi = Infinity;
+      // No measurement is left shorter than this (image px).
+      var least = 1;
+      var limit = function(q) {
+        var c = (q[0] - tip[0]) * ux + (q[1] - tip[1]) * uy;
+        if (c > 0) hi = Math.min(hi, c - least);
+        else lo = Math.max(lo, c + least);
+      };
+      limit(other);
+      var m = this._dimMeasured(shape, g);
+      var foot = m ? (end ? m.b : m.a) : { x: tip[0], y: tip[1] };
+      var parts = this._dimLinked(shape, end, g).map(function(l) {
+        var og = l.shape.geometry;
+        limit(l.end ? og.a : og.b);
+        var om = self._dimMeasured(l.shape);
+        var of = om ? (l.end ? om.b : om.a) : { x: tip[0], y: tip[1] };
+        return {
+          shape: l.shape,
+          end: l.end,
+          before: self._snapshotShape(l.shape),
+          // Measured from the same point: it goes where that point goes.
+          sameFoot: Math.hypot(of.x - foot.x, of.y - foot.y) <= 0.5
+        };
+      });
+      this._dimFollow = {
+        kind: "end",
+        owner: shape,
+        end: end,
+        ux: ux, uy: uy,
+        tip: [tip[0], tip[1]],
+        lo: lo, hi: hi,
+        skip: parts.map(function(p) { return p.shape; }),
+        parts: parts
+      };
+    },
+
+    // Slide the end noted by `_dimEndBegin`. With `toFoot`, `pt` is where
+    // the measured point under it now is: the end goes to the spot on the
+    // line across from it, and the extension line is as long as it takes.
+    // Without, `pt` is how far along the line the end has been slid, and
+    // the point goes with it (the extension line moved sideways).
+    _dimEndApply: function(pt, toFoot) {
+      var f = this._dimFollow;
+      if (!f || f.kind !== "end") return;
+      var self = this;
+      var s = toFoot ? (pt.x - f.tip[0]) * f.ux + (pt.y - f.tip[1]) * f.uy : pt;
+      if (f.lo > f.hi) s = 0;
+      else s = Math.max(f.lo, Math.min(f.hi, s));
+      var tip = [f.tip[0] + f.ux * s, f.tip[1] + f.uy * s];
+      var set = function(o, end, foot) {
+        var g = o.geometry;
+        var offs = self._dimOffs(o);
+        var ng = Object.assign({}, g);
+        if (end) ng.b = [tip[0], tip[1]];
+        else ng.a = [tip[0], tip[1]];
+        if (foot) {
+          var ex = ng.b[0] - ng.a[0], ey = ng.b[1] - ng.a[1];
+          var el = Math.hypot(ex, ey);
+          if (el > 0) {
+            var off = (tip[0] - foot.x) * (-ey / el) + (tip[1] - foot.y) * (ex / el);
+            if (Math.abs(off) < 1e-9) off = 0;
+            var oa = end ? offs[0] : off, ob = end ? off : offs[1];
+            var meta = Object.assign({}, o.metadata || {});
+            if (oa) meta.standoff = oa;
+            else delete meta.standoff;
+            meta.standoff_b = ob;
+            o.metadata = meta;
+          }
+        }
+        o.geometry = ng;
+      };
+      set(f.owner, f.end, toFoot ? pt : null);
+      f.parts.forEach(function(p) {
+        set(p.shape, p.end, toFoot && p.sameFoot ? pt : null);
+        p.moved = true;
+        try { self._renderShape(p.shape); } catch (_) {}
+      });
+    },
+
+    // The drag is over: what moved along with the dragged measurement
+    // goes on the undo stack, each as its own step.
+    _dimFollowEnd: function() {
+      var f = this._dimFollow;
+      this._dimFollow = null;
+      if (!f) return;
+      var self = this;
+      f.parts.forEach(function(p) {
+        if (p.moved && p.shape.uuid) self._pushUndo(p.shape.uuid, p.before, self._snapshotShape(p.shape));
+      });
+    },
+
+    // Which extension line of a stood-off measurement image point `pt` is
+    // on (0 = at a, 1 = at b), or null: within the reach a press on the
+    // measurement has, and nearer to it than to the line itself, so the
+    // corner where they meet still takes hold of the whole measurement.
+    _dimExtAt: function(shape, pt) {
+      var m = this._dimMeasured(shape);
+      if (!m) return null;
+      var g = shape.geometry;
+      var dist = function(px, py, qx, qy) {
+        var dx = qx - px, dy = qy - py;
+        var l2 = dx * dx + dy * dy;
+        var t = l2 > 0 ? Math.max(0, Math.min(1, ((pt.x - px) * dx + (pt.y - py) * dy) / l2)) : 0;
+        return Math.hypot(pt.x - (px + dx * t), pt.y - (py + dy * t));
+      };
+      var tol = Math.max(this._textDefaultBoxImagePx() * 0.6, this._shaftHalfWidthImagePx(shape));
+      var onLine = dist(g.a[0], g.a[1], g.b[0], g.b[1]);
+      var da = dist(m.a.x, m.a.y, g.a[0], g.a[1]);
+      var db = dist(m.b.x, m.b.y, g.b[0], g.b[1]);
+      var end = da <= db ? 0 : 1, d = Math.min(da, db);
+      return d <= tol && d < onLine ? end : null;
+    },
+
+    // An extension line pressed and dragged: it alone moves, sideways
+    // along the line of its measurement, taking the measured point at its
+    // foot and whatever other measurement is joined there. The far end
+    // stays, so the measurement grows or shrinks; its neighbour does the
+    // opposite.
+    _startDimExtDrag: function(shape, end, e) {
+      var self = this;
+      self._activateOverlayForShape(shape);
+      self._onShapeTap(shape);
+      var startPt = self._toImage(e);
+      var startGeom = JSON.parse(JSON.stringify(shape.geometry));
+      var historyBefore = self._snapshotShape(shape);
+      var dragged = false;
+      function onMove(ev) {
+        var pt = self._toImage(ev);
+        if (!dragged) {
+          var a = self._imageToContainer(startPt), b = self._imageToContainer(pt);
+          if ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y) < 9) return;
+          dragged = true;
+          self._hideTooltip();
+          self._suspendMidpointHighlight();
+          self._dimFollow = null;
+          self._dimEndBegin(shape, end, startGeom);
+        }
+        var f = self._dimFollow;
+        if (!f) return;
+        self._dimEndApply((pt.x - startPt.x) * f.ux + (pt.y - startPt.y) * f.uy, false);
+        self._renderShape(shape);
+        try { self._positionAllHandles(shape); } catch (_) {}
+      }
+      function onUp() {
+        document.removeEventListener("pointermove", onMove, true);
+        document.removeEventListener("pointerup", onUp, true);
+        document.removeEventListener("pointercancel", onUp, true);
+        if (!dragged) { self._dimFollow = null; return; }
+        self._resumeMidpointHighlight();
+        self._dimFollowEnd();
+        if (shape.uuid) {
+          self._emitChanged();
+          self._pushUndo(shape.uuid, historyBefore, self._snapshotShape(shape));
+        }
+        self._showTooltipFor(shape);
+      }
+      document.addEventListener("pointermove", onMove, true);
+      document.addEventListener("pointerup", onUp, true);
+      document.addEventListener("pointercancel", onUp, true);
+    },
+
     // The other measurements a dragged one can line up with: every other
     // saved dimension on the same page. Locked ones included, as for box
     // snapping: they are the most reliable things on the board to line up
     // with.
     _dimNeighbours: function(shape) {
       var out = [];
+      var skip = this._dimFollow && this._dimFollow.skip;
       (this.shapes || []).forEach(function(s) {
         if (!s || s === shape || s.kind !== "dimension" || !s.uuid) return;
         if (shape && s.image_idx !== shape.image_idx) return;
+        // Not the ones moving along with it: they are where it just was.
+        if (skip && skip.indexOf(s) !== -1) return;
         var g = s.geometry;
         if (g && g.a && g.b) out.push(s);
       });
@@ -9906,8 +10238,8 @@
     // point, arrow tip or extension line), so the join is promised before
     // the click that makes it. The same search the press runs, so what is
     // shown is what happens.
-    _dimToolHover: function(pt) {
-      var held = this._dimPointMagnet({ kind: "dimension", image_idx: pt.imageIdx }, pt, true);
+    _dimToolHover: function(pt, feetOnly) {
+      var held = this._dimPointMagnet({ kind: "dimension", image_idx: pt.imageIdx }, pt, !feetOnly);
       if (held === pt || !this.svg) { this._clearDimHover(); return; }
       var dot = this._dimHoverDot;
       if (!dot) {
@@ -9969,7 +10301,13 @@
         var len = Math.hypot(dx, dy);
         if (len > 0) {
           var nx = -dy / len, ny = dx / len;
-          var off = this._dimStandoff(shape);
+          var offs = this._dimOffs(shape);
+          var off = offs[0];
+          // One of a row keeps the difference between its two extension
+          // lines, and takes the rest of its row along.
+          var skew = offs[1] - offs[0];
+          var isRow = this._dimIsRow(shape);
+          this._dimRowBegin(shape);
           var ma = [g.a[0] - nx * off, g.a[1] - ny * off];
           var mb = [g.b[0] - nx * off, g.b[1] - ny * off];
           // How far the value's middle sits off its line as drawn.
@@ -9988,13 +10326,15 @@
           var mag = this._dimLineMagnet(shape, ma, mb, nx, ny, next, scale);
           this._dimGuide = mag ? mag.guide : null;
           if (mag) next = Math.abs(mag.standoff) < 1e-6 ? 0 : mag.standoff;
-          else if (Math.abs(next) <= DIM_STANDOFF_SNAP_PX / scale) next = 0;
+          else if (!skew && Math.abs(next) <= DIM_STANDOFF_SNAP_PX / scale) next = 0;
           g = Object.assign({}, g, {
             a: [ma[0] + nx * next, ma[1] + ny * next],
             b: [mb[0] + nx * next, mb[1] + ny * next]
           });
           if (next) meta.standoff = next;
           else delete meta.standoff;
+          if (isRow) meta.standoff_b = next + skew;
+          this._dimRowApply(shape, (next - off) * nx, (next - off) * ny);
         }
       }
       var t = this._shaftOffsetFor(g, pt);
@@ -10023,7 +10363,7 @@
           };
         }
       }
-      meta.title_offset = meta.standoff
+      meta.title_offset = this._dimStoodOff({ kind: shape.kind, metadata: meta })
         ? this._dimClampT({ kind: shape.kind, metadata: meta, style: shape.style }, g, t, shape._renderedTitleImage)
         : t;
       shape.geometry = g;
@@ -10039,7 +10379,7 @@
     // the value at its middle. On its points, or with no size to go by,
     // `t` is returned as it came.
     _dimClampT: function(shape, g, t, size) {
-      if (!this._dimStandoff(shape) || !g || !g.a || !g.b || !size) return t;
+      if (!this._dimStoodOff(shape) || !g || !g.a || !g.b || !size) return t;
       var dx = g.b[0] - g.a[0], dy = g.b[1] - g.a[1];
       var len = Math.hypot(dx, dy);
       if (!(len > 0)) return t;
@@ -10076,9 +10416,28 @@
     // `M` of a scale: how far the mapped line now stands from the mapped
     // measured points, across the mapped line. Null when it was not stood
     // off (nothing to keep).
-    _dimScaledStandoff: function(sn, M) {
+    _dimScaledStandoff: function(sn, M, atB) {
       var off = sn.meta && sn.meta.standoff;
       var g = sn.g;
+      // One of a row: each end by its own (`atB` asks for the one at b).
+      var offB = sn.meta && sn.meta.standoff_b;
+      if (typeof offB === "number" && isFinite(offB)) {
+        if (typeof off !== "number" || !isFinite(off)) off = 0;
+        if (!g || !g.a || !g.b) return null;
+        var rdx = g.b[0] - g.a[0], rdy = g.b[1] - g.a[1];
+        var rlen = Math.hypot(rdx, rdy);
+        if (!(rlen > 0)) return null;
+        var rnx = -rdy / rlen, rny = rdx / rlen;
+        var ra = M(g.a), rb = M(g.b);
+        var end = atB ? g.b : g.a, use = atB ? offB : off;
+        var re = atB ? rb : ra;
+        var rm = M([end[0] - rnx * use, end[1] - rny * use]);
+        var rex = rb[0] - ra[0], rey = rb[1] - ra[1];
+        var rel = Math.hypot(rex, rey);
+        if (!(rel > 0)) return use;
+        return (re[0] - rm[0]) * (-rey / rel) + (re[1] - rm[1]) * (rex / rel);
+      }
+      if (atB) return null;
       if (typeof off !== "number" || !isFinite(off) || !off || !g || !g.a || !g.b) return null;
       var dx = g.b[0] - g.a[0], dy = g.b[1] - g.a[1];
       var len = Math.hypot(dx, dy);
@@ -10099,7 +10458,7 @@
     // past them. Never more than a quarter of the line, so a tiny one does
     // not turn inside out.
     _dimInkEnds: function(shape, aC, bC, strokePx) {
-      if (!this._dimStandoff(shape)) return { a: aC, b: bC, inset: 0 };
+      if (!this._dimStoodOff(shape)) return { a: aC, b: bC, inset: 0 };
       var dx = bC.x - aC.x, dy = bC.y - aC.y;
       var len = Math.hypot(dx, dy);
       if (!(len > 0)) return { a: aC, b: bC, inset: 0 };
@@ -11209,7 +11568,8 @@
     // With a measuring tool armed and nothing focused, the controls set
     // how the next measurement's value is drawn.
     _measureDefaultsShown: function() {
-      return (this.activeTool === "dimension" || this.activeTool === "measure") &&
+      return (this.activeTool === "dimension" || this.activeTool === "measure" ||
+          this.activeTool === "dimension_chain") &&
         !this._textEditor && !(this.selectedShapes && this.selectedShapes.length) &&
         !this.editingShape && !this.editingTitleShape;
     },
@@ -12638,7 +12998,7 @@
     _armedShaftTool: function() {
       var t = this.activeTool;
       return !!this.annotationMode &&
-        (t === "line" || t === "arrow" || t === "dimension" || t === "measure");
+        (t === "line" || t === "arrow" || t === "dimension" || t === "dimension_chain" || t === "measure");
     },
 
     _armedInkTool: function() {
@@ -19529,6 +19889,8 @@
         self._dimGuide = null;
         self._dimMidTick = null;
         if (self._snapGuideEls) self._clearSnapGuides();
+        // The rest of a row pulled out by this value went with it.
+        self._dimFollowEnd();
         try { tg.releasePointerCapture(ev.pointerId); } catch (_) {}
         tg.removeEventListener("pointermove", onMove);
         tg.removeEventListener("pointerup", onUp);
@@ -20398,6 +20760,7 @@
       if (this.draftPolygon) {
         this._renderPolygonPreview(this._lastHover);
       }
+      if (this.draftChain) this._renderChain();
       // Keep handles glued to whichever shape currently "owns" them —
       // edit-mode target if any, otherwise the active draft.
       if (this.editingShape) {
@@ -20773,7 +21136,7 @@
       // A shift-press on empty canvas still draws (shift constrains the
       // shape). The text tools gather any shape; a drawing tool only its
       // own kind, so shift-drawing a square over a picture still draws.
-      if (e.shiftKey && !this.draftPolygon && !this.draftCallout &&
+      if (e.shiftKey && !this.draftPolygon && !this.draftCallout && !this.draftChain &&
           this.activeTool !== "eraser") {
         var add = this._sameToolGrabTarget(pt);
         if (!add && (this.activeTool === "text" || this.activeTool === "textbox")) {
@@ -20807,7 +21170,7 @@
       // instead of drawing — see _sameToolGrabTarget. Skipped mid-polygon
       // and mid-callout: those presses are vertex placements for the
       // draft already in flight, wherever they land.
-      if (!this.draftPolygon && !this.draftCallout) {
+      if (!this.draftPolygon && !this.draftCallout && !this.draftChain) {
         var grab = this._sameToolGrabTarget(pt);
         if (grab) {
           // The doc-level tap tracker sees this press too (touch does not
@@ -20837,7 +21200,7 @@
       // dragged to pull its line out is left focused): the click that
       // puts it down is not also the first point of a new measurement.
       if ((this._hasSelection() || this.editingTitleShape) && this.activeTool !== "eraser" &&
-          !this.draftPolygon && !this.draftCallout) {
+          !this.draftPolygon && !this.draftCallout && !this.draftChain) {
         var onShape = this._pressLetsGoOnShape(pt);
         if (this.editingTitleShape) this._exitTitleEditMode();
         this._exitEditMode();
@@ -20885,6 +21248,7 @@
         case "text":      this._startText(pt, e); break;
         case "textbox":   this._startText(pt, e, true); break;
         case "dimension": this._startDimension(pt, e); break;
+        case "dimension_chain": this._chainClick(pt, e); break;
         case "line":      this._startLine(pt, e); break;
         case "arrow":     this._startArrow(pt, e); break;
         case "eraser":    this._startErase(pt, e); break;
@@ -20968,6 +21332,8 @@
           this._arrowToolHover(e);
         } else if (this.activeTool === "dimension") {
           this._dimToolHover(this._toImage(e));
+        } else if (this.activeTool === "dimension_chain") {
+          this._chainHover(this._toImage(e), e);
         } else if (this.activeTool === "eraser" && this._erasingActive) {
           this._eraserMove(this._toImage(e));
         } else if (this.activeTool === "eraser") {
@@ -21035,6 +21401,12 @@
 
     _onPointerUp: function(e) {
       if (this._loupe) this._loupeEnd();
+      // A chain of dimensions whose row was just clicked into place.
+      if (this.draftChain && this.draftChain.placeOnUp) {
+        this._pendingDraw = null;
+        this._chainPlace();
+        return;
+      }
       // Released without travelling: the press was only ever the click
       // that set the label, so there is nothing to draw or clean up.
       this._pendingDraw = null;
@@ -23997,7 +24369,7 @@
     // worse trade than not panning for a moment.
     _beginSpacePan: function() {
       if (this._spacePanning) return;
-      if (this.draftState || this.draftPolygon || this.draftCallout ||
+      if (this.draftState || this.draftPolygon || this.draftCallout || this.draftChain ||
           this._arrowDrag) {
         return;
       }
@@ -24045,7 +24417,7 @@
         this._penFinish();
         return true;
       }
-      if (this.draftState || this.draftPolygon || this.draftCallout) {
+      if (this.draftState || this.draftPolygon || this.draftCallout || this.draftChain) {
         this._cancelDraft();
         return true;
       }
@@ -25051,6 +25423,8 @@
       var soff = s.kind === "dimension" && sn.meta ? this._dimScaledStandoff(sn, M) : null;
       if (soff != null) {
         s.metadata = Object.assign({}, s.metadata || sn.meta, { standoff: soff });
+        var soffB = this._dimScaledStandoff(sn, M, true);
+        if (soffB != null) s.metadata.standoff_b = soffB;
       }
       // Point text writes its own box from its size: render it, then set
       // it back about the middle the scale asked for.
@@ -26000,6 +26374,334 @@
       // pointerup, by `_isClickGesture` in `_commitDimension`.
       this._renderShape(this.draftState);
       this._positionAllHandles(this.draftState);
+    },
+
+    // ---- A chain of dimensions --------------------------------------------
+    //
+    // Several measurements in one gesture, as a row of dimensions is put on
+    // a plan. Click the points to be measured between, one after another;
+    // finish with a second click on the last point (a double-click), Enter
+    // or a right click. One straight row then follows the pointer out to
+    // the side, an extension line running to it from every point, and one
+    // more click (or Enter) places it: one ordinary `dimension` per pair of
+    // neighbouring points, end to end along the row. Where the points do
+    // not lie in a line, the extension lines differ in length
+    // (`metadata.standoff_b`, see `_dimOffs`). Their values are then typed
+    // one after another (Enter or Tab moves on, Escape stops).
+    //
+    // The row is level or upright, and which is the pointer's doing: out
+    // to the side of the points gives an upright row, above or below them
+    // a level one. Only points lying along a slant get a row along it.
+    //
+    // What comes out are measurements like any other, joined end to end
+    // (see `_dimLinked`). Escape cancels at any point before placing.
+
+    _chainClick: function(pt, e) {
+      var d = this.draftChain;
+
+      if (d && d.phase === "pull") {
+        // A click still on the last point places nothing: it is the tail
+        // of the double-click that ended the picking (or a third click of
+        // it), and the row would be there before the pointer had gone
+        // anywhere. Enter places it where it is on purpose.
+        var end = d.points[d.points.length - 1];
+        if (this._isClickGesture(end, pt) || this._isTooCloseToPlace(end, pt)) return;
+        d.row = this._chainRow(d, pt);
+        // Placed on the release, not the press: placing opens the first
+        // value for typing, and an editor opened on the press loses the
+        // focus again to the rest of the click.
+        d.placeOnUp = true;
+        return;
+      }
+
+      // Onto a neighbouring measurement's measured point, like a
+      // dimension's own ends.
+      var free = pt;
+      pt = this._dimPointMagnet({ kind: "dimension", image_idx: pt.imageIdx }, pt, false);
+      if (pt === free && d && d.points.length && e && e.shiftKey) {
+        pt = this._constrainShaftPoint(d.points[d.points.length - 1], pt);
+      }
+
+      if (!d) {
+        var g = svgEl("g");
+        g.classList.add("etcher-shape", "etcher-chain-draft", "is-draft");
+        g.setAttribute("pointer-events", "none");
+        this._applyShapeColor(g, this.activeColor);
+        this.svg.appendChild(g);
+        this._clearDimHover();
+        this.draftChain = {
+          phase: "points",
+          points: [{ x: pt.x, y: pt.y, imageIdx: pt.imageIdx }],
+          hover: null,
+          row: null,
+          el: g,
+          style: this._styleForNewShape("dimension")
+        };
+        this._renderChain();
+        return;
+      }
+
+      var last = d.points[d.points.length - 1];
+      // The point just set, clicked again: done picking.
+      if (this._isClickGesture(last, pt) || this._isTooCloseToPlace(last, pt)) {
+        this._chainAdvance();
+        return;
+      }
+      d.points.push({ x: pt.x, y: pt.y, imageIdx: pt.imageIdx });
+      this._renderChain();
+    },
+
+    // Enter, a right click, or the second click of a double-click: from
+    // picking points to pulling the row out, and from there to placed.
+    _chainAdvance: function() {
+      var d = this.draftChain;
+      if (!d) return;
+      if (d.phase === "points") {
+        // One point measures nothing.
+        if (d.points.length < 2) return;
+        d.phase = "pull";
+        d.row = this._chainRow(d, d.hover || d.points[d.points.length - 1]);
+        this._clearDimHover();
+        this._renderChain();
+        return;
+      }
+      this._chainPlace();
+    },
+
+    _chainHover: function(pt, e) {
+      var d = this.draftChain;
+      if (!d) {
+        // Nothing begun: show where a first click would take hold.
+        this._dimToolHover(pt, true);
+        return;
+      }
+      if (d.phase === "points") {
+        var free = pt;
+        pt = this._dimPointMagnet({ kind: "dimension", image_idx: pt.imageIdx }, pt, false);
+        if (pt === free && e && e.shiftKey) {
+          pt = this._constrainShaftPoint(d.points[d.points.length - 1], pt);
+        }
+        this._dimToolHover(free, true);
+        d.hover = { x: pt.x, y: pt.y };
+      } else {
+        d.hover = { x: pt.x, y: pt.y };
+        d.row = this._chainRow(d, pt);
+      }
+      this._renderChain();
+    },
+
+    // The row for a pointer at `pt`: the way it runs (ux, uy), and for
+    // every point the spot on the row across from it (`tips`) and how far
+    // the row stands off from it (`offs`, signed, positive to the right of
+    // the way the row runs). The row passes through the pointer, or falls
+    // into line with a measurement already there that it comes near.
+    _chainRow: function(d, pt) {
+      var P = d.points;
+      var p0 = P[0], pl = P[P.length - 1];
+      var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      P.forEach(function(p) {
+        minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+        minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+      });
+      var w = maxX - minX, h = maxY - minY;
+      var dx = pl.x - p0.x, dy = pl.y - p0.y;
+      var len = Math.hypot(dx, dy);
+      var deg = len > 0 ? Math.atan2(Math.abs(dy), Math.abs(dx)) * 180 / Math.PI : (h > w ? 90 : 0);
+      var ux, uy;
+      // Along a slant only when the points themselves lie along it (a
+      // slanted wall); points that step or wander get a level or upright
+      // row whatever the slant from first to last.
+      var slanted = len > 0 && deg > CHAIN_AXIS_DEG && deg < 90 - CHAIN_AXIS_DEG &&
+        P.every(function(p) {
+          return Math.abs((p.x - p0.x) * -dy + (p.y - p0.y) * dx) / len <= len * 0.1;
+        });
+      if (slanted) {
+        ux = dx / len; uy = dy / len;
+      } else {
+        var upright = deg >= 45;
+        // The other way is on offer only where there is something to
+        // measure that way: points in a line have no width to speak of.
+        var outX = Math.max(minX - pt.x, pt.x - maxX, 0);
+        var outY = Math.max(minY - pt.y, pt.y - maxY, 0);
+        if (upright && outY > outX && w >= h * 0.25) upright = false;
+        else if (!upright && outX > outY && h >= w * 0.25) upright = true;
+        ux = upright ? 0 : 1; uy = upright ? 1 : 0;
+        if (ux * dx + uy * dy < 0) { ux = -ux; uy = -uy; }
+      }
+      var nx = -uy, ny = ux;
+      var across = P.map(function(p) { return (p.x - p0.x) * nx + (p.y - p0.y) * ny; });
+      var along = P.map(function(p) { return (p.x - p0.x) * ux + (p.y - p0.y) * uy; });
+      var c = (pt.x - p0.x) * nx + (pt.y - p0.y) * ny;
+      var scale = 1;
+      try { scale = this._markerScale() || 1; } catch (_) { scale = 1; }
+      var lo = Math.min.apply(null, along), hi = Math.max.apply(null, along);
+      var mag = null;
+      try {
+        mag = this._dimLineMagnet({ image_idx: p0.imageIdx },
+          [p0.x + ux * lo, p0.y + uy * lo], [p0.x + ux * hi, p0.y + uy * hi], nx, ny, c, scale);
+      } catch (_) { mag = null; }
+      if (mag) {
+        c = mag.standoff;
+      } else {
+        // Points in a line, and the pointer still near it: on them.
+        var flat = across.every(function(v) { return Math.abs(v) < 0.5; });
+        if (flat && Math.abs(c) <= DIM_STANDOFF_SNAP_PX / scale) c = 0;
+      }
+      return {
+        ux: ux, uy: uy,
+        tips: P.map(function(p, i) { return [p.x + nx * (c - across[i]), p.y + ny * (c - across[i])]; }),
+        offs: across.map(function(v) { var o = c - v; return Math.abs(o) < 1e-9 ? 0 : o; })
+      };
+    },
+
+    // The measurements a chain comes to: for each pair of neighbouring
+    // points, the ends of its stretch of the row and the standoff at each
+    // (by that stretch's own direction, which is against the row's where
+    // the points double back). Points across from the same spot on the
+    // row have nothing between them and are left out.
+    _chainSegments: function(d) {
+      var out = [];
+      var row = d.row;
+      if (!row) return out;
+      for (var i = 0; i + 1 < d.points.length; i++) {
+        var a = row.tips[i], b = row.tips[i + 1];
+        var s = (b[0] - a[0]) * row.ux + (b[1] - a[1]) * row.uy;
+        if (!(Math.abs(s) > 0.01)) continue;
+        var dir = s < 0 ? -1 : 1;
+        out.push({
+          a: [a[0], a[1]],
+          b: [b[0], b[1]],
+          feet: [[d.points[i].x, d.points[i].y], [d.points[i + 1].x, d.points[i + 1].y]],
+          standoff: row.offs[i] * dir,
+          standoff_b: row.offs[i + 1] * dir
+        });
+      }
+      return out;
+    },
+
+    // The draft as it stands: the points and the stretch to the pointer
+    // while picking; the row itself, with its extension lines, while it is
+    // being pulled out.
+    _renderChain: function() {
+      var d = this.draftChain;
+      if (!d || !d.el) return;
+      var self = this;
+      var g = d.el;
+      while (g.firstChild) g.removeChild(g.firstChild);
+
+      var px = 2;
+      try { px = this._shaftStrokePx({ style: d.style }, LINE_WEIGHT_PX * this._boardLineScale()); } catch (_) { px = 2; }
+      var C = function(p) { return self._imageToContainer({ x: p[0], y: p[1], imageIdx: d.points[0].imageIdx }); };
+      var line = function(p, q, w, dash) {
+        var a = C(p), b = C(q);
+        var ln = svgEl("line", {
+          x1: a.x, y1: a.y, x2: b.x, y2: b.y,
+          stroke: "currentColor", fill: "none", "stroke-linecap": "round", "stroke-width": w
+        });
+        if (dash) ln.setAttribute("stroke-dasharray", dash);
+        g.appendChild(ln);
+      };
+      var dot = function(p, r) {
+        var c = C(p);
+        g.appendChild(svgEl("circle", { cx: c.x, cy: c.y, r: r || Math.max(3, px * 1.4), fill: "currentColor", stroke: "none" }));
+      };
+
+      var pts = d.points.map(function(p) { return [p.x, p.y]; });
+
+      if (d.phase === "points") {
+        for (var i = 0; i + 1 < pts.length; i++) line(pts[i], pts[i + 1], px, null);
+        if (d.hover) line(pts[pts.length - 1], [d.hover.x, d.hover.y], Math.max(1, px * 0.6), "4 4");
+        pts.forEach(function(p) { dot(p); });
+        return;
+      }
+
+      var row = d.row;
+      if (row) {
+        // One line through every spot the points come across to, an
+        // extension line from each point, and a mark where it lands.
+        var first = row.tips[0], lo = 0, hi = 0;
+        var at = row.tips.map(function(t) { return (t[0] - first[0]) * row.ux + (t[1] - first[1]) * row.uy; });
+        at.forEach(function(v) { lo = Math.min(lo, v); hi = Math.max(hi, v); });
+        line([first[0] + row.ux * lo, first[1] + row.uy * lo], [first[0] + row.ux * hi, first[1] + row.uy * hi], px, null);
+        row.tips.forEach(function(t, k) {
+          if (row.offs[k]) line(pts[k], t, px, null);
+          dot(t, Math.max(2, px));
+        });
+      }
+      pts.forEach(function(p) { dot(p); });
+    },
+
+    // A dimension's own elements, as `_startDimension` builds them, for a
+    // measurement that is made already whole.
+    _newDimensionEl: function() {
+      var g = svgEl("g");
+      g.classList.add("etcher-shape", "etcher-dimension", "is-draft");
+      var shaft = svgEl("line", { "stroke-width": "2", stroke: "currentColor", fill: "none" });
+      shaft.classList.add("etcher-dim-shaft");
+      g.appendChild(shaft);
+      for (var i = 0; i < 2; i++) {
+        var arrow = svgEl("polyline", {
+          "stroke-width": "2", stroke: "currentColor", fill: "none",
+          "stroke-linejoin": "round", "stroke-linecap": "round"
+        });
+        arrow.classList.add("etcher-dim-arrow");
+        g.appendChild(arrow);
+      }
+      this._applyShapeColor(g, this.activeColor);
+      this.svg.appendChild(g);
+      return g;
+    },
+
+    // Place the row: one dimension per stretch, then on to their values.
+    _chainPlace: function() {
+      var d = this.draftChain;
+      if (!d) return;
+      var segs = this._chainSegments(d);
+      if (d.el && d.el.parentNode) d.el.parentNode.removeChild(d.el);
+      this.draftChain = null;
+      this._clearDimHover();
+      if (!segs.length) return;
+
+      var self = this;
+      var made = [];
+      segs.forEach(function(sg) {
+        var el = self._newDimensionEl();
+        el.classList.remove("is-draft");
+        // `_finalizeShape` reads the standoff a draft carries.
+        self.draftState = {
+          kind: "dimension",
+          geometry: { a: sg.a, b: sg.b },
+          el: el,
+          style: d.style,
+          metadata: sg.standoff
+            ? { standoff: sg.standoff, standoff_b: sg.standoff_b }
+            : { standoff_b: sg.standoff_b }
+        };
+        self._finalizeShape("dimension", { a: sg.a, b: sg.b }, el, function(shape) { made.push(shape); }, d.style);
+      });
+      this.draftState = null;
+      if (!made.length) return;
+
+      // The first value opens for typing, as a single dimension's does;
+      // Enter or Tab then goes on to the next (see the editor's keys).
+      this._chainLabels = made.slice(1);
+      this._suppressEditDismissUntil = Date.now() + 400;
+      this._enterEditMode(made[0]);
+      this._freshShape = made[0];
+      this._startTextEdit(made[0]);
+    },
+
+    // After a value is entered: the next measurement of the chain just
+    // placed, if there is one and it is still there.
+    _chainLabelNext: function() {
+      var queue = this._chainLabels;
+      if (!queue || !queue.length) { this._chainLabels = null; return; }
+      var next = queue.shift();
+      if (!queue.length) this._chainLabels = null;
+      if (!next || !this.shapes || this.shapes.indexOf(next) === -1) { this._chainLabels = null; return; }
+      this._suppressEditDismissUntil = Date.now() + 400;
+      this._enterEditMode(next);
+      this._startTextEdit(next);
     },
 
     _commitDimension: function(pt) {
@@ -27507,6 +28209,7 @@
         document.removeEventListener("pointercancel", onUp, true);
         self._resumeMidpointHighlight();
         if (self.svg) self.svg.classList.remove("is-over-text-frame");
+        self._dimFollowEnd();
         if (moved && shape.uuid) {
           self._emitChanged();
           self._pushUndo(shape.uuid, historyBefore, self._snapshotShape(shape));
@@ -28960,8 +29663,16 @@
           }
           e.preventDefault();
           self._commitTextEdit();
+          // A chain just placed: on to the next measurement's value.
+          self._chainLabelNext();
+        } else if (e.key === "Tab" && self._chainLabels && self._chainLabels.length) {
+          e.preventDefault();
+          self._commitTextEdit();
+          self._chainLabelNext();
         } else if (e.key === "Escape") {
           e.preventDefault();
+          // Escape stops the walk along a chain as well.
+          self._chainLabels = null;
           self._cancelTextEdit();
         }
       });
@@ -29475,6 +30186,10 @@
       if (born && typeof born.standoff === "number" && born.standoff) {
         shape.metadata = { standoff: born.standoff };
       }
+      // One of a row (the chain tool): each end's own standoff.
+      if (born && typeof born.standoff_b === "number" && isFinite(born.standoff_b)) {
+        shape.metadata = Object.assign({}, shape.metadata || {}, { standoff_b: born.standoff_b });
+      }
       // Strip mode: tag the shape with the image it was drawn on so the
       // pushed `etcher:annotations-changed` payload carries `image_idx`,
       // and so subsequent hit-tests / handle renders / interactions can
@@ -29610,6 +30325,11 @@
         this.draftPolygon.el.parentNode.removeChild(this.draftPolygon.el);
       }
       this.draftPolygon = null;
+      if (this.draftChain && this.draftChain.el && this.draftChain.el.parentNode) {
+        this.draftChain.el.parentNode.removeChild(this.draftChain.el);
+      }
+      this.draftChain = null;
+      this._chainLabels = null;
       if (this.draftCallout && this.draftCallout.el && this.draftCallout.el.parentNode) {
         this.draftCallout.el.parentNode.removeChild(this.draftCallout.el);
       }
@@ -31951,6 +32671,8 @@
         try { handleEl.releasePointerCapture(ev.pointerId); } catch (_) {}
         self._loupeEnd();
         self._resumeMidpointHighlight();
+        // Measurements joined to a dragged end went with it.
+        self._dimFollowEnd();
         // An arrow endpoint drag paints the target's anchors as it goes;
         // they're a drag-time readout and shouldn't outlive the release.
         self._removeTargetDots();
@@ -32177,6 +32899,12 @@
       // Locked shape: no drag-to-move. Fall through to the tap path so a
       // click still pins the tooltip (browse-mode behavior).
       if (shape.readonly) { this._onShapeTap(shape); return; }
+      // A measurement pressed on one of its extension lines: that line is
+      // what moves (see `_startDimExtDrag`), not the whole measurement.
+      if (shape.kind === "dimension" && !e.altKey) {
+        var extEnd = this._dimExtAt(shape, this._toImage(e));
+        if (extEnd != null) { this._startDimExtDrag(shape, extEnd, e); return; }
+      }
       // Alt-grab drags a COPY — the tldraw/Figma duplication gesture. The
       // clone is created in place before the drag starts, so the rest of
       // this function simply moves it; the original never moves, and the
@@ -32599,6 +33327,13 @@
           var dimGeom = startGeom;
           // A measured point joins a neighbouring measurement's.
           if (shape.kind === "dimension") pt = this._dimPointMagnet(shape, pt);
+          // One of a row: its line stays where it is, and the point goes
+          // to the pointer on an extension line of whatever length.
+          if (this._dimIsRow(shape) && (idx === 0 || idx === 1)) {
+            this._dimEndBegin(shape, idx, startGeom);
+            this._dimEndApply(pt, true);
+            break;
+          }
           var dimOut = this._dimEndDrag(shape, startGeom, idx, pt);
           if (dimOut) {
             shape.geometry = dimOut;

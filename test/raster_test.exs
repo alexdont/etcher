@@ -255,6 +255,16 @@ defmodule Etcher.RasterTest do
       assert {x1, y1} == {650.0, 100.0}, "its right is the board's left"
       assert x2 < 500
 
+      # One of a row: the standoff at b on its own.
+      assert [{_, ay, _, _}, {_, by, _, by2}] =
+               lines.(%{"standoff" => -200, "standoff_b" => -50}, level) -- plain
+
+      assert {ay, by} == {500.0, 350.0}, "each end down to its own point"
+      assert by2 < 300, "and past the line the same way"
+
+      assert [{bx, by, _, _}] = lines.(%{"standoff_b" => -50}, level) -- plain
+      assert {bx, by} == {900.0, 350.0}, "only the end that stands off has one"
+
       # Nothing for none, and only a measurement has them.
       assert lines.(%{"standoff" => 0}, level) == plain
 

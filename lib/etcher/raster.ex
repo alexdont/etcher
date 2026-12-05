@@ -392,14 +392,20 @@ defmodule Etcher.Raster do
   # `b` are the ends of the drawn line, and the measured points are those
   # ends stepped back across it by the standoff. Two extension lines run
   # from the measured points to a little past the line, as on the canvas.
+  # One of a straight row carries the standoff at `b` on its own
+  # (`metadata.standoff_b`), `standoff` then being the one at `a`: its
+  # extension lines differ in length.
   defp dimension_extensions("dimension", g, meta) do
-    with off when is_number(off) and off != 0 <- get(meta, "standoff"),
+    off_a = standoff(get(meta, "standoff"))
+    off_b = if is_number(get(meta, "standoff_b")), do: get(meta, "standoff_b"), else: off_a
+
+    with true <- off_a != 0 or off_b != 0,
          [{:line, x1, y1, x2, y2}] <- ab_line(g),
          len when len > 0 <- :math.sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)) do
       {nx, ny} = {-(y2 - y1) / len, (x2 - x1) / len}
-      over = if off > 0, do: @arrow_head_len * 0.6, else: -@arrow_head_len * 0.6
 
-      for {x, y} <- [{x1, y1}, {x2, y2}] do
+      for {x, y, off} <- [{x1, y1, off_a}, {x2, y2, off_b}], off != 0 do
+        over = if off > 0, do: @arrow_head_len * 0.6, else: -@arrow_head_len * 0.6
         {:line, num(x - nx * off), num(y - ny * off), num(x + nx * over), num(y + ny * over)}
       end
     else
@@ -408,6 +414,9 @@ defmodule Etcher.Raster do
   end
 
   defp dimension_extensions(_kind, _g, _meta), do: []
+
+  defp standoff(v) when is_number(v), do: v
+  defp standoff(_), do: 0
 
   defp rect(%{} = g) do
     with_keys(g, ["x", "y", "w", "h"], fn x, y, w, h -> [{:rect, x, y, w, h}] end)

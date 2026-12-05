@@ -36,6 +36,19 @@ function layer(extra) {
   return Object.assign({
     _dimStandoff: extract("_dimStandoff"),
     _dimMeasured: extract("_dimMeasured"),
+    _dimOffs: extract("_dimOffs"),
+    _dimStoodOff: extract("_dimStoodOff"),
+    _dimIsRow: extract("_dimIsRow"),
+    _dimLinked: extract("_dimLinked"),
+    _dimRowOf: extract("_dimRowOf"),
+    _dimRowBegin: extract("_dimRowBegin"),
+    _dimRowApply: extract("_dimRowApply"),
+    _dimEndBegin: extract("_dimEndBegin"),
+    _dimEndApply: extract("_dimEndApply"),
+    _dimFollowEnd: extract("_dimFollowEnd"),
+    _dimExtAt: extract("_dimExtAt"),
+    _snapshotShape: (s) => JSON.parse(JSON.stringify({ geometry: s.geometry, metadata: s.metadata || null })),
+    _renderShape() {},
     _dragShaftLabel: extract("_dragShaftLabel"),
     _dimEndDrag: extract("_dimEndDrag"),
     _dimClampT: extract("_dimClampT"),
@@ -760,6 +773,107 @@ const nearPt = (p, x, y, msg) => { near(p[0] !== undefined ? p[0] : p.x, x, msg 
   assert.strictEqual(scaled.call(L, { g: { a: [0, 0], b: [100, 0] }, meta: null }, about({ x: 0, y: 0 }, 2, 2)), null);
   const a = src.indexOf("    _xfScaleShape: function");
   assert.ok(src.slice(a, src.indexOf("\n    },", a)).includes("this._dimScaledStandoff(sn, M)"), "used when the frame resizes it");
+}
+
+// ── one of a row: an extension line of its own length at each end ─────────
+{
+  const L = layer({ shapes: [] });
+  // A level line at y = -100 over points at (0, 0) and (200, -40).
+  const r = shape("dimension", [0, -100], [200, -100], { standoff: -100, standoff_b: -60 });
+  assert.deepStrictEqual(L._dimOffs(r), [-100, -60]);
+  assert.deepStrictEqual(L._dimOffs(shape("dimension", [0, 0], [9, 0], { standoff: 30 })), [30, 30], "without it, both ends alike");
+  assert.strictEqual(L._dimIsRow(r), true);
+  assert.strictEqual(L._dimIsRow(shape("dimension", [0, 0], [9, 0], { standoff: 30 })), false);
+  const m = L._dimMeasured(r);
+  nearPt(m.a, 0, 0, "a's point"); nearPt(m.b, 200, -40, "b's point, nearer the line");
+  // Stood off at one end only is still stood off.
+  const half = shape("dimension", [0, 0], [200, 0], { standoff_b: 50 });
+  assert.strictEqual(L._dimStoodOff(half), true);
+  nearPt(L._dimMeasured(half).a, 0, 0, "that end on its point"); nearPt(L._dimMeasured(half).b, 200, -50, "the other off it");
+  assert.strictEqual(L._dimMeasured(shape("dimension", [0, 0], [200, 0], { standoff_b: 0 })), null, "flat on both");
+
+  // Its point dragged: the line stays where it is, the end goes across
+  // from the point, the extension line is as long as it takes.
+  L._dimEndBegin(r, 1, { a: [0, -100], b: [200, -100] });
+  L._dimEndApply({ x: 260, y: 30 }, true);
+  nearPt(r.geometry.a, 0, -100, "the other end stays"); nearPt(r.geometry.b, 260, -100, "this one slides along the line");
+  assert.deepStrictEqual([r.metadata.standoff, r.metadata.standoff_b], [-100, -130]);
+  nearPt(L._dimMeasured(r).b, 260, 30, "the point is where it was dragged to");
+  // Not through its own other end: it stops a hair short of it.
+  L._dimEndApply({ x: -50, y: 0 }, true);
+  nearPt(r.geometry.b, 1, -100, "held at the least length");
+  L._dimFollowEnd();
+  assert.strictEqual(L._dimFollow, null);
+}
+
+// Joined end to end: the place they meet moves for both.
+{
+  const undo = [];
+  const mk = () => {
+    const a = Object.assign(shape("dimension", [0, -100], [200, -100], { standoff: -100, standoff_b: -60 }), { uuid: "a" });
+    const b = Object.assign(shape("dimension", [200, -100], [500, -100], { standoff: -60, standoff_b: -100 }), { uuid: "b" });
+    const off = Object.assign(shape("dimension", [200, -100], [200, -400], { standoff: 20 }), { uuid: "c" });
+    const L = layer({ shapes: [a, b, off], _pushUndo: (uuid) => undo.push(uuid) });
+    return { a, b, off, L };
+  };
+  let { a, b, off, L } = mk();
+  assert.deepStrictEqual(L._dimLinked(a, 1).map((l) => [l.shape.uuid, l.end]), [["b", 0]], "the one running on from its end, not the one turning off");
+  assert.deepStrictEqual(L._dimLinked(a, 0), []);
+  assert.deepStrictEqual(L._dimRowOf(a).map((o) => o.uuid), ["b"]);
+
+  // The extension line slid sideways: both lines' ends and the point go.
+  L._dimEndBegin(a, 1, a.geometry);
+  L._dimEndApply(40, false);
+  nearPt(a.geometry.b, 240, -100, "its own end"); nearPt(b.geometry.a, 240, -100, "and its neighbour's");
+  nearPt(L._dimMeasured(a).b, 240, -40, "the point moved with the line"); nearPt(L._dimMeasured(b).a, 240, -40, "for both");
+  nearPt(b.geometry.b, 500, -100, "the neighbour's far end stays");
+  assert.deepStrictEqual(off.geometry, { a: [200, -100], b: [200, -400] }, "one that only starts there is left alone");
+  // No further than the neighbour is long.
+  L._dimEndApply(900, false);
+  nearPt(a.geometry.b, 499, -100, "stopped short of the neighbour's far end");
+  L._dimFollowEnd();
+  assert.deepStrictEqual(undo, ["b"], "the neighbour's move is its own undo step");
+
+  // The shared point dragged: both extension lines go to it.
+  ({ a, b, off, L } = mk());
+  L._dimEndBegin(a, 1, a.geometry);
+  L._dimEndApply({ x: 180, y: 10 }, true);
+  nearPt(L._dimMeasured(a).b, 180, 10, "the dragged one"); nearPt(L._dimMeasured(b).a, 180, 10, "and the one sharing the point");
+  nearPt(b.geometry.a, 180, -100, "its line still begins where the other's ends");
+  L._dimFollowEnd();
+
+  // Pulled out by its value: the whole row goes, each keeping its points.
+  ({ a, b, off, L } = mk());
+  L._dragShaftLabel(a, { x: 100, y: -180 });
+  near(a.geometry.a[1], b.geometry.a[1], "one line still");
+  assert.ok(a.geometry.a[1] < -150, "and further out: " + a.geometry.a[1]);
+  nearPt(L._dimMeasured(a).a, 0, 0, "points where they were"); nearPt(L._dimMeasured(b).b, 500, 0, "points where they were");
+  near(a.metadata.standoff_b - a.metadata.standoff, 40, "the difference between its extension lines kept");
+  assert.deepStrictEqual(off.geometry, { a: [200, -100], b: [200, -400] });
+  L._dimFollowEnd();
+}
+
+// Which extension line a press is on; the line itself wins where they meet.
+{
+  const L = layer({ _textDefaultBoxImagePx: () => 20, _shaftHalfWidthImagePx: () => 1 });
+  const r = shape("dimension", [0, -100], [200, -100], { standoff: -100, standoff_b: -60 });
+  assert.strictEqual(L._dimExtAt(r, { x: 3, y: -40 }), 0, "a's");
+  assert.strictEqual(L._dimExtAt(r, { x: 196, y: -70 }), 1, "b's");
+  assert.strictEqual(L._dimExtAt(r, { x: 100, y: -98 }), null, "on the line");
+  assert.strictEqual(L._dimExtAt(r, { x: 4, y: -99 }), null, "at the corner: the measurement, not the extension line");
+  assert.strictEqual(L._dimExtAt(r, { x: 100, y: -40 }), null, "nowhere near");
+  assert.strictEqual(L._dimExtAt(shape("dimension", [0, 0], [200, 0]), { x: 0, y: 0 }), null, "none to be on");
+  const a = src.indexOf("    _startShapeMove: function");
+  assert.ok(/var extEnd = this\._dimExtAt\(shape, this\._toImage\(e\)\);\s+if \(extEnd != null\) \{ this\._startDimExtDrag\(shape, extEnd, e\); return; \}/.test(src.slice(a, a + 3000)), "a press there drags that line");
+}
+
+// Scaled, each end keeps its own.
+{
+  const scaled = extract("_dimScaledStandoff");
+  const sn = { g: { a: [0, -100], b: [200, -100] }, meta: { standoff: -100, standoff_b: -60 } };
+  const M = (p) => [p[0] * 2, p[1] * 2];
+  near(scaled(sn, M), -200, "a's"); near(scaled(sn, M, true), -120, "b's");
+  assert.strictEqual(scaled({ g: sn.g, meta: { standoff: -100 } }, M, true), null, "nothing of its own to keep at b");
 }
 
 console.log("measure_standoff_test: ok");

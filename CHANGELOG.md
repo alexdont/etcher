@@ -6,6 +6,39 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **A row-of-dimensions tool (`:dimension_chain`), for several
+  measurements in one go.** Click the points to measure between, one after
+  another; finish with a second click on the last point (a double-click),
+  Enter or a right click; then move the pointer to the side, and one
+  straight row follows it out, an extension line running to it from every
+  point; a click (or Enter) places it. The row is level or upright (out to
+  the side of the points gives an upright row, above or below them a level
+  one); points lying along a slant get a row along it. It makes one ordinary
+  `dimension` per pair of neighbouring points, end to end. Their values are
+  then typed one after another: Enter or Tab moves to the next, Escape
+  stops. A point clicked near an existing measurement's measured point lands
+  on it, Shift squares a point to the one before, a row pulled near an
+  existing row falls into line with it, and Escape cancels before placing.
+  Not in the default `tools`; a host lists it to offer it.
+- **A measurement's two extension lines can differ in length:**
+  `metadata.standoff_b` is the standoff at `b` on its own, `standoff` then
+  being the one at `a`. That is what the row tool writes where its points do
+  not lie in a line. Absent, both ends stand off by `standoff` as before, so
+  stored measurements read the same. `Etcher.Raster` draws it. The point of
+  such a measurement, dragged, moves on its own: the line stays where it is.
+- **An extension line can be dragged**: it moves sideways along its
+  measurement's line, taking the measured point with it, so the measurement
+  grows or shrinks from that end. (A press on an extension line used to
+  move the whole measurement; the line itself still does.)
+- **Measurements that meet end to end on one line are joined there**, as in
+  a string of dimensions: dragging the extension line or the point where
+  two meet moves it for both, and pulling one out by its value takes the
+  whole row. This is read off where they are, so it holds for a row made
+  by hand as much as for one from the row tool. Each measurement that moved
+  along is its own undo step.
+
 ## [0.30.0] — 2026-12-04
 
 ### Added

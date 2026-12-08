@@ -3938,6 +3938,7 @@
     text:      '<path d="M5 6h14M12 6v12"/>',
     measure:   '<rect x="2.5" y="4" width="10" height="16" rx="1.8"/><path d="M15 8.75l6.5 6.5-3.25 3.25v-13l3.25 3.25-6.5 6.5"/>',
     dimension: '<path d="M5 12h14M5 12l3-3M5 12l3 3M19 12l-3-3M19 12l-3 3"/>',
+    dimension_chain: '<path d="M3 8h18M3 5v14M12 5v10M21 5v14M3 8l2.5-2M3 8l2.5 2M21 8l-2.5-2M21 8l-2.5 2"/>',
     line:      '<path d="M5 19 19 5"/>',
     arrow:     '<path d="M5 19 19 5M19 5 12.4 7.4M19 5 16.6 11.6"/>',
     eraser:    '<path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/>'
@@ -5849,6 +5850,24 @@
           return;
         }
 
+        // Backspace pops the last clicked point (or steps back from pulling
+        // into picking) instead of cancelling the whole chain.
+        if (e.key === "Backspace" && self.draftChain) {
+          e.preventDefault();
+          if (self.draftChain.phase === "pull") {
+            self.draftChain.phase = "points";
+            self.draftChain.row = null;
+            if (self._snapGuideEls) self._clearSnapGuides();
+            self._renderChain();
+          } else if (self.draftChain.points.length > 1) {
+            self.draftChain.points.pop();
+            self._renderChain();
+          } else {
+            self._cancelDraft();
+          }
+          return;
+        }
+
         // Enter takes a reading while the laser measure is armed — for when
         // the meter's own button is out of reach.
         if (e.key === "Enter" && self.activeTool === "measure" && Laser.state() === "on" &&
@@ -6653,7 +6672,8 @@
       var clip = function(cmd) { try { document.execCommand(cmd); } catch (_) {} };
       // A shape the user locked: the one thing to do with it is unlock it.
       if (shape && shape.readonly) {
-        return [{ label: "Unlock", run: function() { self._setLocked([shape], false); } }];
+        var lockGroup = self._dimLockedGroupOf ? self._dimLockedGroupOf(shape) : [shape];
+        return [{ label: "Unlock", run: function() { self._setLocked(lockGroup, false); } }];
       }
       if (shape) {
         var arrange = self._canArrange();
@@ -6725,8 +6745,13 @@
         var inGroup = (self.selectedShapes || []).indexOf(shape) !== -1;
         if (!inGroup) {
           if (self.activeTool != null) self._selectTool(null);
-          self._clearSelection();
-          self._enterEditMode(shape);
+          var dimGroup = self._dimGroupOf ? self._dimGroupOf(shape) : [shape];
+          if (dimGroup.length > 1) {
+            self._selectDimGroup(dimGroup);
+          } else {
+            self._clearSelection();
+            self._enterEditMode(shape);
+          }
         }
         self._syncActionBar();
       }
@@ -9293,6 +9318,9 @@
         if (!this._isPointFrame(this.editingShape)) {
           (this.midpointHandles || []).forEach(function(h) { h.style.color = c; });
         }
+      } else if (this._dimGroupHandlesActive && this.selectedShapes && this.selectedShapes.length) {
+        var dc = this._handleColor(this.selectedShapes[0]);
+        (this.handles || []).forEach(function(h) { h.style.color = dc; });
       }
       if (this.editingTitleShape) {
         var tc = this._isPointLabel(this.editingTitleShape)
@@ -9364,6 +9392,9 @@
       // exactly the moment the user most wants them — they had to type,
       // commit, and re-select before the panel would talk about the label.
       if (this._textEditor && this._textEditor.shape) {
+        if (this._chainRing && this._chainRing.indexOf(this._textEditor.shape) !== -1) {
+          return this._chainRing.slice();
+        }
         return [this._textEditor.shape];
       }
       if (this.selectedShapes && this.selectedShapes.length) {
@@ -9485,6 +9516,12 @@
         self._applyShapeColor(poly.el, ps.color || self.activeColor, ps);
         self._applyLineParams(poly.el, ps, self._markerScale());
         self._renderPolygonPreview(self._lastHover || null);
+      }
+      var chain = self.draftChain;
+      if (chain && chain.el) {
+        chain.style = self._styleForNewShape("dimension");
+        self._applyShapeColor(chain.el, (chain.style && chain.style.color) || self.activeColor, chain.style);
+        self._renderChain();
       }
     },
 
@@ -9807,7 +9844,7 @@
     // The measurements joined to `shape` at one end of its line (0 = a,
     // 1 = b; `geom` to read it from a geometry other than its own): each
     // as { shape, end }. Locked ones are not joined: they do not move.
-    _dimLinked: function(shape, end, geom) {
+    _dimLinked: function(shape, end, geom, includeReadonly) {
       var g = geom || shape.geometry;
       var out = [];
       if (!g || !g.a || !g.b) return out;
@@ -9816,7 +9853,7 @@
       var len = Math.hypot(dx, dy);
       if (!(len > 0)) return out;
       this._dimNeighbours(shape).forEach(function(o) {
-        if (o.readonly) return;
+        if (!includeReadonly && o.readonly) return;
         var og = o.geometry;
         var ox = og.b[0] - og.a[0], oy = og.b[1] - og.a[1];
         var ol = Math.hypot(ox, oy);
@@ -9832,12 +9869,12 @@
 
     // Every other measurement of the row `shape` is in, through however
     // many joins.
-    _dimRowOf: function(shape) {
+    _dimRowOf: function(shape, includeReadonly) {
       var seen = [shape], queue = [shape];
       while (queue.length) {
         var cur = queue.shift();
         for (var end = 0; end < 2; end++) {
-          var linked = this._dimLinked(cur, end);
+          var linked = this._dimLinked(cur, end, null, includeReadonly);
           for (var i = 0; i < linked.length; i++) {
             if (seen.indexOf(linked[i].shape) !== -1) continue;
             seen.push(linked[i].shape);
@@ -9846,6 +9883,124 @@
         }
       }
       return seen.slice(1);
+    },
+
+    // The whole cohesive measurement group `shape` belongs to: itself plus
+    // every editable measurement joined end-to-end along the same line.
+    // For any standalone measurement or other shape kind, `[shape]`.
+    _dimGroupOf: function(shape) {
+      if (!shape || shape.kind !== "dimension" || !shape.uuid || shape.readonly) {
+        return shape ? [shape] : [];
+      }
+      var others = this._dimRowOf(shape);
+      return others.length ? [shape].concat(others) : [shape];
+    },
+
+    // All user-locked measurements joined end-to-end with `shape`, so
+    // right-clicking any segment of a locked chain unlocks the whole thing.
+    _dimLockedGroupOf: function(shape) {
+      if (!shape || shape.kind !== "dimension" || !shape.uuid || !this._isUserLocked(shape)) {
+        return shape ? [shape] : [];
+      }
+      var self = this;
+      var others = this._dimRowOf(shape, true).filter(function(o) { return self._isUserLocked(o); });
+      return others.length ? [shape].concat(others) : [shape];
+    },
+
+    // True when `selectedShapes` is a single cohesive multi-measurement row
+    // (and nothing else): shown with its blue outlines and one draggable dot
+    // at each measured point rather than a group transform frame.
+    _isSingleDimGroupSelection: function() {
+      var sel = this.selectedShapes;
+      if (!sel || sel.length < 2) return false;
+      if (!sel[0] || sel[0].kind !== "dimension" || !this._dimGroupOf) return false;
+      var group = this._dimGroupOf(sel[0]);
+      if (group.length !== sel.length) return false;
+      for (var i = 0; i < sel.length; i++) {
+        if (group.indexOf(sel[i]) === -1) return false;
+      }
+      return true;
+    },
+
+    // Deduplicated measured-point handles for a cohesive multi-measurement:
+    // one dot per unique foot across all segments in the row.
+    _dimGroupHandleSpecs: function(group) {
+      var specs = [];
+      var self = this;
+      (group || []).forEach(function(s) {
+        if (!s || s.kind !== "dimension" || s.readonly) return;
+        var pts = self._handlePositions(s);
+        for (var end = 0; end < 2; end++) {
+          var pt = pts && pts[end];
+          if (!pt) continue;
+          var dup = false;
+          for (var j = 0; j < specs.length; j++) {
+            if (Math.hypot(specs[j].pt.x - pt.x, specs[j].pt.y - pt.y) <= 0.5) {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup) specs.push({ shape: s, end: end, pt: pt });
+        }
+      });
+      return specs;
+    },
+
+    _renderDimGroupHandles: function() {
+      this._removeHandles();
+      if (!this._isSingleDimGroupSelection() || this.editingShape || !this.annotationMode) return;
+      var group = this.selectedShapes.slice();
+      var specs = this._dimGroupHandleSpecs(group);
+      if (!specs.length) return;
+      var self = this;
+      this._activateOverlayForShape(group[0]);
+      var handleColor = this._handleColor(group[0]);
+      this.handles = specs.map(function(spec, idx) {
+        var h = svgEl("circle", { r: HANDLE_R });
+        h.classList.add("etcher-handle");
+        h.style.color = handleColor;
+        h.dataset.index = idx;
+        h._dimSpec = { shape: spec.shape, end: spec.end };
+        self.svg.appendChild(h);
+        var onDown = function(e) { self._startHandleDrag(spec.shape, spec.end, h, e); };
+        h.addEventListener("pointerdown", onDown);
+        self._addGrabHalo(h, HANDLE_GRAB_RADIUS, onDown);
+        self._positionHandle(h, spec.pt);
+        return h;
+      });
+      this._dimGroupHandlesActive = true;
+      this._dimGroupHandled = group;
+      this._syncGrabRadii(this.handles, []);
+    },
+
+    _syncDimGroupHandles: function() {
+      if (this._isSingleDimGroupSelection() && !this.editingShape && this.annotationMode) {
+        var sel = this.selectedShapes;
+        var same = this._dimGroupHandlesActive && this._dimGroupHandled &&
+          this._dimGroupHandled.length === sel.length &&
+          this._dimGroupHandled.every(function(s, i) { return s === sel[i]; });
+        if (!same) this._renderDimGroupHandles();
+        else this._positionAllHandles(null);
+      } else if (this._dimGroupHandlesActive) {
+        this._removeHandles();
+      }
+    },
+
+    // Select a cohesive multi-measurement row as one unit.
+    _selectDimGroup: function(group) {
+      var self = this;
+      if (!group || !group.length) return;
+      if (group.length === 1) {
+        this._clearSelection();
+        this._enterEditMode(group[0]);
+        return;
+      }
+      this._exitEditMode();
+      this._exitTitleEditMode();
+      this._clearSelection();
+      group.forEach(function(s) { self._addToSelection(s); });
+      if (typeof this._syncStyleInspector === "function") this._syncStyleInspector();
+      if (typeof this._syncActionBar === "function") this._syncActionBar();
     },
 
     // A measurement's value is about to pull its line out: note the rest
@@ -10051,11 +10206,14 @@
         self._dimEndApply((pt.x - startPt.x) * f.ux + (pt.y - startPt.y) * f.uy, false);
         self._renderShape(shape);
         try { self._positionAllHandles(shape); } catch (_) {}
+        if (self._xf) try { self._positionTransformBox(); } catch (_) {}
+        if (typeof self._loupeTrack === "function") self._loupeTrack(ev);
       }
       function onUp() {
         document.removeEventListener("pointermove", onMove, true);
         document.removeEventListener("pointerup", onUp, true);
         document.removeEventListener("pointercancel", onUp, true);
+        if (self._loupe) self._loupeEnd();
         if (!dragged) { self._dimFollow = null; return; }
         self._resumeMidpointHighlight();
         self._dimFollowEnd();
@@ -10068,6 +10226,92 @@
       document.addEventListener("pointermove", onMove, true);
       document.addEventListener("pointerup", onUp, true);
       document.addEventListener("pointercancel", onUp, true);
+    },
+
+    // Magnetize a dragged measure-point dot `pt` to the perpendicular level
+    // (same height on a horizontal bar, same column on a vertical bar, same
+    // standoff on a slanted bar) of any other dot in the same measurement or
+    // cohesive multi-measurement row. Sets `this._dimFootGuide` to a line
+    // spanning the aligned dots while snapped, or null otherwise.
+    _dimFootHeightMagnet: function(shape, idx, startGeom, pt, lockAxis) {
+      this._dimFootGuide = null;
+      if (!shape || shape.kind !== "dimension") return pt;
+      var g = startGeom || shape.geometry;
+      if (!g || !g.a || !g.b) return pt;
+      var dx = g.b[0] - g.a[0], dy = g.b[1] - g.a[1];
+      var len = Math.hypot(dx, dy);
+      if (!(len > 0)) return pt;
+      var ux = dx / len, uy = dy / len;
+      var nx = -uy, ny = ux;
+      if (lockAxis === "x" && Math.abs(nx) < 0.9) return pt;
+      if (lockAxis === "y" && Math.abs(ny) < 0.9) return pt;
+
+      var self = this;
+      var follow = this._dimFollow;
+      var parts = (follow && follow.kind === "end" && follow.parts) || [];
+      // Temporarily clear `_dimFollow` so `_dimGroupOf` walks past linked
+      // neighbours in `follow.skip` and sees sibling dots on BOTH sides.
+      this._dimFollow = null;
+      var group;
+      try { group = this._dimGroupOf ? this._dimGroupOf(shape) : [shape]; }
+      finally { this._dimFollow = follow; }
+      var isDraggedEnd = function(s, end) {
+        if (s === shape && end === idx) return true;
+        for (var k = 0; k < parts.length; k++) {
+          if (parts[k].shape === s && parts[k].end === end && parts[k].sameFoot) return true;
+        }
+        return false;
+      };
+
+      var candidates = [];
+      group.forEach(function(s) {
+        if (!s || s.kind !== "dimension") return;
+        var sg = s === shape ? g : s.geometry;
+        var m = self._dimMeasured(s, sg);
+        var feet = m
+          ? [m.a, m.b]
+          : (sg && sg.a && sg.b ? [{ x: sg.a[0], y: sg.a[1] }, { x: sg.b[0], y: sg.b[1] }] : []);
+        for (var end = 0; end < feet.length; end++) {
+          if (isDraggedEnd(s, end)) continue;
+          candidates.push(feet[end]);
+        }
+      });
+      if (!candidates.length) return pt;
+
+      var scale = 1;
+      try { scale = this._markerScale() || 1; } catch (_) { scale = 1; }
+      var reach = DIM_MAGNET_PX / (scale > 0 ? scale : 1);
+      var best = null, bestMiss = reach;
+      candidates.forEach(function(q) {
+        var dPerp = (pt.x - q.x) * nx + (pt.y - q.y) * ny;
+        var miss = Math.abs(dPerp);
+        if (miss <= bestMiss) {
+          bestMiss = miss;
+          best = { q: q, dPerp: dPerp };
+        }
+      });
+      if (!best) return pt;
+
+      var snapped = Object.assign({}, pt, {
+        x: pt.x - nx * best.dPerp,
+        y: pt.y - ny * best.dPerp
+      });
+      var ref = best.q;
+      var along = [(snapped.x - ref.x) * ux + (snapped.y - ref.y) * uy];
+      candidates.forEach(function(q) {
+        var dp = Math.abs((q.x - ref.x) * nx + (q.y - ref.y) * ny);
+        if (dp <= 0.5) {
+          along.push((q.x - ref.x) * ux + (q.y - ref.y) * uy);
+        }
+      });
+      var lo = Math.min.apply(null, along), hi = Math.max.apply(null, along);
+      if (hi - lo > 0.5) {
+        this._dimFootGuide = {
+          a: { x: ref.x + ux * lo, y: ref.y + uy * lo },
+          b: { x: ref.x + ux * hi, y: ref.y + uy * hi }
+        };
+      }
+      return snapped;
     },
 
     // The other measurements a dragged one can line up with: every other
@@ -10458,15 +10702,16 @@
     // past them. Never more than a quarter of the line, so a tiny one does
     // not turn inside out.
     _dimInkEnds: function(shape, aC, bC, strokePx) {
-      if (!this._dimStoodOff(shape)) return { a: aC, b: bC, inset: 0 };
+      var offs = this._dimOffs(shape);
+      if (!offs[0] && !offs[1]) return { a: aC, b: bC, inset: 0 };
       var dx = bC.x - aC.x, dy = bC.y - aC.y;
       var len = Math.hypot(dx, dy);
       if (!(len > 0)) return { a: aC, b: bC, inset: 0 };
       var inset = Math.min(strokePx / 2, len / 4);
       var ux = dx / len, uy = dy / len;
       return {
-        a: { x: aC.x + ux * inset, y: aC.y + uy * inset },
-        b: { x: bC.x - ux * inset, y: bC.y - uy * inset },
+        a: offs[0] ? { x: aC.x + ux * inset, y: aC.y + uy * inset } : aC,
+        b: offs[1] ? { x: bC.x - ux * inset, y: bC.y - uy * inset } : bC,
         inset: inset
       };
     },
@@ -10486,8 +10731,12 @@
         }
         return;
       }
+      var offs = this._dimOffs(shape);
+      var active = [];
+      if (offs[0]) active.push([m.a, aC]);
+      if (offs[1]) active.push([m.b, bC]);
       var lines = [];
-      for (i = 0; i < 2; i++) {
+      for (i = 0; i < active.length; i++) {
         var ln = have[i];
         if (!ln) {
           ln = svgEl("line", { stroke: "currentColor", fill: "none", "stroke-linecap": "round" });
@@ -10497,11 +10746,13 @@
         }
         lines.push(ln);
       }
+      for (i = active.length; i < have.length; i++) {
+        if (have[i].parentNode) have[i].parentNode.removeChild(have[i]);
+      }
       var over = DIM_EXT_OVERSHOOT_PX * strokePx / LINE_WEIGHT_PX;
-      var ends = [[m.a, aC], [m.b, bC]];
-      for (i = 0; i < 2; i++) {
-        var from = this._imageToContainer(ends[i][0]);
-        var to = ends[i][1];
+      for (i = 0; i < active.length; i++) {
+        var from = this._imageToContainer(active[i][0]);
+        var to = active[i][1];
         var ex = to.x - from.x, ey = to.y - from.y;
         var el2 = Math.hypot(ex, ey) || 1;
         lines[i].setAttribute("x1", from.x);
@@ -10539,6 +10790,21 @@
       if (seen >= 90 - 1e-6) seen -= 180;
       if (seen < -90 - 1e-6) seen += 180;
       return seen - board;
+    },
+
+    // On a vertical (or near-vertical) line, a label set "below" the line
+    // and turning with it sits on the opposite side of the shaft from
+    // "above". Flipping it 180° keeps it readable (vertical top-to-bottom
+    // instead of bottom-to-top) while turning its baseline to face the
+    // line instead of facing outward. Non-vertical lines stay unflipped
+    // so horizontal and diagonal labels never read upside down.
+    _labelFlippedToLine: function(shape) {
+      if (!this._labelFollowsLine(shape) || this._labelPlace(shape) !== "below") return false;
+      var deg = this._shaftLabelDeg(shape);
+      var board = 0;
+      try { board = this._canvasRotation() || 0; } catch (_) { board = 0; }
+      var seen = (((deg + board) % 360) + 540) % 360 - 180;
+      return Math.abs(seen) >= 85;
     },
 
     // A shaft's stroke width in on-screen px. A styled width lives in canvas
@@ -11371,6 +11637,12 @@
     _freshTargets: function(targets) {
       var f = this._freshShape;
       if (!f) return false;
+      if (this._chainRing && this._textEditor && this._textEditor.shape &&
+          this._chainRing.indexOf(this._textEditor.shape) !== -1 &&
+          targets && targets.length === this._chainRing.length) {
+        var ring = this._chainRing;
+        if (targets.every(function(s, i) { return s === ring[i]; })) return true;
+      }
       if (!targets || targets.length !== 1 || targets[0] !== f) return false;
       if (this.editingShape === f) return true;
       if (this.selectedShapes && this.selectedShapes.length === 1 &&
@@ -11389,6 +11661,10 @@
         // here rather than folded in there.
         return !!s && (s.kind === "marker" || s.kind === "callout" ||
                        self._isStrokeShape(s.kind) || self._isShaftKind(s.kind));
+      }
+      if (this._textEditor && this._textEditor.shape && this._chainRing &&
+          this._chainRing.indexOf(this._textEditor.shape) !== -1) {
+        return this._chainRing.filter(eligible);
       }
       if (this.selectedShapes && this.selectedShapes.length) {
         return this.selectedShapes.filter(eligible);
@@ -11558,7 +11834,12 @@
     _measureTargetShapes: function() {
       var dim = function(s) { return !!s && s.kind === "dimension"; };
       if (this._textEditor && this._textEditor.shape) {
-        return dim(this._textEditor.shape) ? [this._textEditor.shape] : [];
+        var edShape = this._textEditor.shape;
+        if (!dim(edShape)) return [];
+        if (this._chainRing && this._chainRing.indexOf(edShape) !== -1) {
+          return this._chainRing.filter(dim);
+        }
+        return [edShape];
       }
       if (this.selectedShapes && this.selectedShapes.length) return this.selectedShapes.filter(dim);
       if (dim(this.editingShape)) return [this.editingShape];
@@ -11618,9 +11899,13 @@
         if (self.editingShape === shape) {
           try { self._positionAllHandles(shape); } catch (_) {}
         }
+        if (self.editingTitleShape === shape) {
+          try { self._positionAllTitleHandles(shape); } catch (_) {}
+        }
         if (shape.uuid) self._pushUndo(shape.uuid, before, self._snapshotShape(shape));
       });
       if (shapes.length) this._emitChanged();
+      else if (typeof this._restyleDrafts === "function") this._restyleDrafts();
       this._syncMeasureRow();
       this._syncStyleChips();
     },
@@ -11919,6 +12204,9 @@
           if (shape.kind === "marker" || shape.kind === "callout" ||
               self._isShaftKind(shape.kind)) {
             self._renderShape(shape);
+            if (self.editingTitleShape === shape) {
+              try { self._positionAllTitleHandles(shape); } catch (_) {}
+            }
           } else {
             self._applyLineParams(shape.el, shape.style, self._markerScale());
           }
@@ -16607,7 +16895,8 @@
       // params — or, the first time it is armed, in the board's base style
       // rather than whatever the previous tool was left in. After the ink
       // bank above, which this then overrides for the tool being armed.
-      if (STYLE_MEMORY_TOOLS.indexOf(toolKey) !== -1 && toolKey !== prevTool) {
+      if ((STYLE_MEMORY_TOOLS.indexOf(toolKey) !== -1 || toolKey === "dimension_chain") &&
+          toolKey !== prevTool) {
         self._applyToolStyle(toolKey);
       }
 
@@ -16784,7 +17073,7 @@
 
     // The shape tool whose style the controls are editing right now, or null.
     _styleMemoryTool: function() {
-      var t = this.activeTool;
+      var t = this.activeTool === "dimension_chain" ? "dimension" : this.activeTool;
       return STYLE_MEMORY_TOOLS.indexOf(t) !== -1 ? t : null;
     },
 
@@ -16815,6 +17104,7 @@
     // its swatch; one from outside it (the wheel) stands with none selected,
     // the same as the shared palette treats it.
     _applyToolStyle: function(tool) {
+      if (tool === "dimension_chain") tool = "dimension";
       if (!this._toolStyleBase) this._toolStyleBase = this._currentToolStyle();
       var all = this._getPref("tool_styles");
       var mem = all && typeof all === "object" && all[tool];
@@ -16944,15 +17234,20 @@
         self._emitChanged();
       }
 
+      var chainEd = this._textEditor && this._textEditor.shape && this._chainRing &&
+        this._chainRing.indexOf(this._textEditor.shape) !== -1
+        ? this._chainRing.slice() : null;
       var colorTargets = titleTarget
         ? []
-        : (this.selectedShapes && this.selectedShapes.length)
-          ? this.selectedShapes.slice()
-          : this.editingShape
-            ? [this.editingShape]
-            : (this._textEditor && this._textEditor.shape)
-              ? [this._textEditor.shape]
-              : [];
+        : chainEd
+          ? chainEd
+          : (this.selectedShapes && this.selectedShapes.length)
+            ? this.selectedShapes.slice()
+            : this.editingShape
+              ? [this.editingShape]
+              : (this._textEditor && this._textEditor.shape)
+                ? [this._textEditor.shape]
+                : [];
       colorTargets.forEach(function(shape) {
         if (!shape.uuid) return;
         var before = self._snapshotShape(shape);
@@ -17370,7 +17665,16 @@
     // riding an arrow or a dimension stays upright along its line, unless
     // it is set to turn with the line (`_labelFollowsLine`).
     _labelRot: function(shape) {
-      if (this._labelFollowsLine(shape)) return this._shaftLabelDeg(shape);
+      if (this._labelFollowsLine(shape)) {
+        var deg = this._shaftLabelDeg(shape);
+        if (this._labelFlippedToLine && this._labelFlippedToLine(shape)) {
+          var board = 0;
+          try { board = this._canvasRotation() || 0; } catch (_) { board = 0; }
+          var seen = (((deg + board) % 360) + 540) % 360 - 180;
+          deg += seen > 0 ? -180 : 180;
+        }
+        return deg;
+      }
       if (!shape || this._labelRidesShaft(shape.kind) || this._isTextKind(shape.kind)) return 0;
       if (this._isBoxRotatable(shape)) return this._shapeRot(shape);
       var r = shape.style && shape.style.title_rotation;
@@ -19856,9 +20160,10 @@
             if (dimGuides.length) self._renderSnapGuides(dimGuides);
             else if (self._snapGuideEls) self._clearSnapGuides();
             // A measurement's line may have moved with its value.
-            if (self.editingShape === shape) {
+            if (self.editingShape === shape || self._dimGroupHandlesActive) {
               try { self._positionAllHandles(shape); } catch (_) {}
             }
+            if (self._xf) try { self._positionTransformBox(); } catch (_) {}
             if (self.editingTitleShape === shape) {
               self._positionAllTitleHandles(shape);
             }
@@ -20765,6 +21070,8 @@
       // edit-mode target if any, otherwise the active draft.
       if (this.editingShape) {
         this._positionAllHandles(this.editingShape);
+      } else if (this._dimGroupHandlesActive) {
+        this._positionAllHandles(null);
       } else {
         var d = this._draftActive();
         if (d) this._positionAllHandles(d);
@@ -20941,6 +21248,7 @@
       // text family is one kind for editing purposes — either tool grabs
       // either shape.
       if (t === "textbox") return shape.kind === "text";
+      if (t === "dimension_chain") return shape.kind === "dimension";
       return shape.kind === t;
     },
 
@@ -20993,7 +21301,17 @@
           this._addToSelection(had[i]);
         }
       }
-      this._toggleInSelection(shape);
+      var group = this._dimGroupOf ? this._dimGroupOf(shape) : [shape];
+      if (group.length > 1) {
+        var self = this;
+        var already = this._isInSelection(shape);
+        group.forEach(function(m) {
+          if (already) self._removeFromSelection(m);
+          else self._addToSelection(m);
+        });
+      } else {
+        this._toggleInSelection(shape);
+      }
       // The doc-level tap tracker sees this press too; it must not turn
       // the same click into a plain select of this one shape on release.
       if (e) this._sameToolGrab = { pointerId: e.pointerId, at: Date.now() };
@@ -21047,7 +21365,9 @@
       // grabbing the one it would join. (Its line, its value and the rest
       // of its extension lines still grab; so do its handles, which sit
       // above the canvas once it is selected.)
-      if (hit.kind === "dimension" && this._dimPointMagnet &&
+      if (hit.kind === "dimension" && this.activeTool === "dimension" &&
+          !(this._isInSelection && this._isInSelection(hit)) && this.editingShape !== hit &&
+          this._dimPointMagnet &&
           this._dimPointMagnet({ kind: "dimension", image_idx: hit.image_idx }, pt, true) !== pt) {
         return null;
       }
@@ -21117,6 +21437,7 @@
       // A draft left waiting for its second click owns this press: the
       // gesture already in flight finishes rather than a new one starting
       // on top of it.
+      this._armedShift = !!(e && e.shiftKey);
       if (this._placeArmedDraft(pt)) {
         // The finishing click may have just opened a label or text editor;
         // its default action would move focus to where it landed and blur
@@ -21178,6 +21499,10 @@
           // not ALSO track a tap on the same gesture.
           this._sameToolGrab = { pointerId: e.pointerId, at: Date.now() };
           if (this._isInSelection(grab) && this.selectedShapes.length > 1) {
+            if (grab.kind === "dimension" && !e.altKey) {
+              var extEnd = this._dimExtAt(grab, pt);
+              if (extEnd != null) { this._startDimExtDrag(grab, extEnd, e); return; }
+            }
             this._startMultiShapeMove(grab, e);
           } else {
             this._startShapeMove(grab, e);
@@ -21297,7 +21622,26 @@
       else if (draft.kind === "rectangle") this._commitRectangle(pt);
       else if (draft.kind === "circle") this._commitCircle(pt);
       else if (draft.kind === "text") this._commitText(pt);
-      else {
+      else if (draft.kind === "dimension") {
+        // Settle snapping, row-chaining and Shift locking on the placing
+        // click, matching `_commitDimension` so two-click matches drag.
+        var armedShift = this._armedShift != null ? this._armedShift : !!draft.shift;
+        this._armedShift = null;
+        if (armedShift) {
+          if (draft.chain && this._constrainAxisPoint) pt = this._constrainAxisPoint(anchor, pt);
+          else if (this._constrainShaftPoint) pt = this._constrainShaftPoint(anchor, pt);
+          if (this._dimDraftChain) this._dimDraftChain(draft, anchor, pt);
+        } else {
+          if (this._dimPointMagnet) pt = this._dimPointMagnet({ kind: "dimension", image_idx: pt.imageIdx }, pt, true);
+          if (this._dimRowMagnet) pt = this._dimRowMagnet(draft, anchor, pt);
+          if (this._dimDraftChain) this._dimDraftChain(draft, anchor, pt);
+        }
+        if (this._isTooCloseToPlace(anchor, pt)) {
+          this._cancelDraft();
+          return true;
+        }
+        this._commitShaftDraft(this._shaftGeometry(anchor, pt));
+      } else {
         // The placing click settles an arrow's head, snap included.
         if (draft.kind === "arrow") this._updateDimension(pt);
         this._commitShaftDraft(this._shaftGeometry(anchor, pt));
@@ -21636,8 +21980,14 @@
       if (this._tooltipDocked() && !this.annotationMode) return;
       var id = shape.uuid;
       if (this.annotationMode && !shape.readonly) {
-        // Edit handles only appear in annotation mode + cursor tool.
-        this._enterEditMode(shape);
+        // A multi-measurement row selects as one cohesive piece.
+        var dimGroup = this._dimGroupOf ? this._dimGroupOf(shape) : [shape];
+        if (dimGroup.length > 1) {
+          this._selectDimGroup(dimGroup);
+        } else {
+          // Edit handles only appear in annotation mode + cursor tool.
+          this._enterEditMode(shape);
+        }
       } else {
         // Browse mode, OR a locked (readonly) shape in annotation mode:
         // pin the tooltip so the user can dwell on the comment preview
@@ -21949,6 +22299,12 @@
         if (self.annotationMode && self.activeTool == null &&
             self.selectedShapes && self.selectedShapes.length > 0) {
           if (self._isInSelection(hit)) {
+            if (hit.kind === "dimension" && !e.altKey) {
+              var extPt = ptDirect;
+              if (!extPt) { try { extPt = self._toImage(e); } catch (_) { extPt = null; } }
+              var extEnd = extPt ? self._dimExtAt(hit, extPt) : null;
+              if (extEnd != null) { self._startDimExtDrag(hit, extEnd, e); return; }
+            }
             self._startMultiShapeMove(hit, e);
             return;
           }
@@ -22089,6 +22445,7 @@
         // just the text-ish kinds — double-click is how a label gets
         // created in the first place. `_startTextEdit` no-ops for kinds
         // that have nowhere to put one.
+        if (self.selectedShapes && self.selectedShapes.length) self._clearSelection();
         self._enterEditMode(hit);
         self._startTextEdit(hit);
       };
@@ -22192,16 +22549,26 @@
       // so refreshing while the field still held the previous shape drew the
       // old answer both times — controls that never appeared on the one you
       // pointed at, and never left the one you'd left.
+      var prevGroup = this._hoveredGroup || (prev ? [prev] : []);
+      var nextGroup = next ? (this._dimGroupOf ? this._dimGroupOf(next) : [next]) : [];
       this._hoveredShape = next;
-      if (prev !== next && prev && prev.el) {
-        prev.el.classList.remove("is-hovered");
-        this._refreshImageRing(prev);
-        this._refreshMediaChrome(prev);
-      }
-      if (prev !== next && next && next.el) {
-        next.el.classList.add("is-hovered");
-        this._refreshImageRing(next);
-        this._refreshMediaChrome(next);
+      this._hoveredGroup = nextGroup;
+      if (prev !== next) {
+        var self = this;
+        prevGroup.forEach(function(s) {
+          if (s && s.el && nextGroup.indexOf(s) === -1) {
+            s.el.classList.remove("is-hovered");
+            self._refreshImageRing(s);
+            self._refreshMediaChrome(s);
+          }
+        });
+        nextGroup.forEach(function(s) {
+          if (s && s.el) {
+            s.el.classList.add("is-hovered");
+            self._refreshImageRing(s);
+            self._refreshMediaChrome(s);
+          }
+        });
       }
       // Docked: a hover changes nothing about the panel — the section is
       // the selection's, and the pointer does not select. What a hover
@@ -24582,7 +24949,7 @@
     _shapesInBox: function(r) {
       var self = this;
       if (!r) return [];
-      return (self.shapes || []).filter(function(s) {
+      var hits = (self.shapes || []).filter(function(s) {
         if (!s.uuid) return false;
         if (s.readonly) return false; // locked shapes can't be selected/edited
         var bb = self._shapeBBoxImagePx(s);
@@ -24590,6 +24957,16 @@
         return bb.x <= r.x2 && bb.x + bb.w >= r.x1 &&
                bb.y <= r.y2 && bb.y + bb.h >= r.y1;
       });
+      // Touching any segment of a joined measurement row selects the whole
+      // row as one cohesive piece (both live preview and commit).
+      if (!self._dimGroupOf) return hits;
+      var out = [];
+      hits.forEach(function(s) {
+        self._dimGroupOf(s).forEach(function(m) {
+          if (m && !m.readonly && out.indexOf(m) === -1) out.push(m);
+        });
+      });
+      return out;
     },
 
     // Coalesced to a frame: a pointermove can fire several times between
@@ -24785,6 +25162,10 @@
         }
         var dxI = pt.x - startPt.x;
         var dyI = pt.y - startPt.y;
+        if (ev.shiftKey) {
+          if (Math.abs(dxI) > Math.abs(dyI)) dyI = 0;
+          else dxI = 0;
+        }
         snapshots.forEach(function(snap) {
           snap.shape.geometry = self._translateGeometry(
             snap.shape.kind, snap.geometry, dxI, dyI
@@ -24801,11 +25182,13 @@
           }
           self._renderShape(snap.shape);
         });
+        if (self._xf) try { self._positionTransformBox(); } catch (_) {}
         // A shape can be in the selection AND the one whose dots are up (a
         // box-selected shape picks them up once it has been moved): they
         // go with it. Without this they stayed where the drag started.
         var ed = self.editingShape;
         if (ed && self.selectedShapes.indexOf(ed) !== -1) self._positionAllHandles(ed);
+        else if (self._dimGroupHandlesActive) self._positionAllHandles(null);
       }
 
       function onUp(ev) {
@@ -24996,6 +25379,9 @@
       var sel = (this.selectedShapes || []).filter(function(s) {
         return s && s.el && !s.readonly && self.shapes.indexOf(s) !== -1;
       });
+      // A single cohesive multi-measurement on its own uses its measure-point
+      // dots rather than a group transform frame (like a single dimension).
+      if (this._isSingleDimGroupSelection && this._isSingleDimGroupSelection()) return [];
       if (sel.length >= 2 || (sel.length === 1 && !this.editingShape)) return sel;
       if (this.editingShape && this._xfOwnsSingle(this.editingShape)) return [this.editingShape];
       return [];
@@ -25099,6 +25485,7 @@
     },
 
     _syncTransformBox: function() {
+      if (typeof this._syncDimGroupHandles === "function") this._syncDimGroupHandles();
       var targets = this._xfTargets();
       var xf = this._xf;
       if (!targets.length) { this._removeTransformBox(); return; }
@@ -25882,6 +26269,42 @@
       return { x: a.x + Math.cos(ang) * len, y: a.y + Math.sin(ang) * len };
     },
 
+    // Shift-lock a point strictly horizontally or vertically from `a`
+    // (whichever axis has travelled further) — matches how Shift locks
+    // shape moves and extension-line drags.
+    _constrainAxisPoint: function(a, pt) {
+      var dx = pt.x - a.x, dy = pt.y - a.y;
+      return Math.abs(dx) >= Math.abs(dy)
+        ? Object.assign({}, pt, { y: a.y })
+        : Object.assign({}, pt, { x: a.x });
+    },
+
+    // Sticky Shift axis lock from `origin` (where a handle was picked up or a
+    // draft began): once locked to horizontal ("x") or vertical ("y"), it stays
+    // on that axis no matter how far perpendicular the pointer moves until the
+    // pointer returns within ~18 screen px of `origin`'s centerline.
+    _lockAxisFromOrigin: function(origin, pt, state) {
+      var dx = pt.x - origin.x, dy = pt.y - origin.y;
+      var scale = 1;
+      try { scale = this._markerScale() || 1; } catch (_) { scale = 1; }
+      var band = 18 / (scale > 0 ? scale : 1);
+      var axis = state && state.axis;
+      if (!axis) {
+        if (Math.hypot(dx, dy) < 1e-6) {
+          return Object.assign({}, pt, { x: origin.x, y: origin.y });
+        }
+        axis = Math.abs(dx) >= Math.abs(dy) ? "x" : "y";
+      } else if (axis === "x") {
+        if (Math.abs(dx) <= band && Math.abs(dy) > band) axis = "y";
+      } else if (axis === "y") {
+        if (Math.abs(dy) <= band && Math.abs(dx) > band) axis = "x";
+      }
+      if (state) state.axis = axis;
+      return axis === "x"
+        ? Object.assign({}, pt, { y: origin.y })
+        : Object.assign({}, pt, { x: origin.x });
+    },
+
     _updateRectangle: function(pt) {
       var a = this.draftState.anchor;
       if (this.draftState.shift) pt = this._constrainRectPoint(a, pt);
@@ -26348,10 +26771,24 @@
         headSnap = state.snap;
       }
       if (headSnap) pt = { x: headSnap.x, y: headSnap.y };
-      else if (ds.shift) pt = this._constrainShaftPoint(a, pt);
+      else if (ds.shift) {
+        if (ds.kind === "dimension" && ds.chain) {
+          if (!ds._axisLock) ds._axisLock = { axis: null };
+          pt = this._lockAxisFromOrigin
+            ? this._lockAxisFromOrigin(a, pt, ds._axisLock)
+            : this._constrainAxisPoint(a, pt);
+        } else {
+          pt = this._constrainShaftPoint(a, pt);
+        }
+        if (ds.kind === "dimension") {
+          this._dimDraftChain(ds, a, pt);
+          this._syncDimMagnetDot(ds.el, null);
+        }
+      }
       // A new measurement ends on a neighbour's measured point when drawn
       // up to it.
       else if (ds.kind === "dimension") {
+        if (ds._axisLock) ds._axisLock.axis = null;
         var freeEnd = pt;
         pt = this._dimPointMagnet({ kind: "dimension", image_idx: pt.imageIdx }, pt, true);
         var onPoint = pt !== freeEnd;
@@ -26406,7 +26843,7 @@
         // anywhere. Enter places it where it is on purpose.
         var end = d.points[d.points.length - 1];
         if (this._isClickGesture(end, pt) || this._isTooCloseToPlace(end, pt)) return;
-        d.row = this._chainRow(d, pt);
+        d.row = this._chainRow(d, pt, !!(e && e.shiftKey));
         // Placed on the release, not the press: placing opens the first
         // value for typing, and an editor opened on the press loses the
         // focus again to the rest of the click.
@@ -26419,7 +26856,9 @@
       var free = pt;
       pt = this._dimPointMagnet({ kind: "dimension", image_idx: pt.imageIdx }, pt, false);
       if (pt === free && d && d.points.length && e && e.shiftKey) {
-        pt = this._constrainShaftPoint(d.points[d.points.length - 1], pt);
+        pt = this._constrainAxisPoint
+          ? this._constrainAxisPoint(d.points[d.points.length - 1], pt)
+          : this._constrainShaftPoint(d.points[d.points.length - 1], pt);
       }
 
       if (!d) {
@@ -26432,7 +26871,7 @@
         this.draftChain = {
           phase: "points",
           points: [{ x: pt.x, y: pt.y, imageIdx: pt.imageIdx }],
-          hover: null,
+          hover: { x: pt.x, y: pt.y },
           row: null,
           el: g,
           style: this._styleForNewShape("dimension")
@@ -26479,13 +26918,20 @@
         var free = pt;
         pt = this._dimPointMagnet({ kind: "dimension", image_idx: pt.imageIdx }, pt, false);
         if (pt === free && e && e.shiftKey) {
-          pt = this._constrainShaftPoint(d.points[d.points.length - 1], pt);
+          pt = this._constrainAxisPoint
+            ? this._constrainAxisPoint(d.points[d.points.length - 1], pt)
+            : this._constrainShaftPoint(d.points[d.points.length - 1], pt);
         }
         this._dimToolHover(free, true);
         d.hover = { x: pt.x, y: pt.y };
       } else {
         d.hover = { x: pt.x, y: pt.y };
-        d.row = this._chainRow(d, pt);
+        d.row = this._chainRow(d, pt, !!(e && e.shiftKey));
+        if (d.row && d.row.guide && typeof this._renderSnapGuides === "function") {
+          this._renderSnapGuides([d.row.guide]);
+        } else if (this._snapGuideEls) {
+          this._clearSnapGuides();
+        }
       }
       this._renderChain();
     },
@@ -26495,7 +26941,7 @@
     // the row stands off from it (`offs`, signed, positive to the right of
     // the way the row runs). The row passes through the pointer, or falls
     // into line with a measurement already there that it comes near.
-    _chainRow: function(d, pt) {
+    _chainRow: function(d, pt, forceOrtho, skipMagnet) {
       var P = d.points;
       var p0 = P[0], pl = P[P.length - 1];
       var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -26511,10 +26957,17 @@
       // Along a slant only when the points themselves lie along it (a
       // slanted wall); points that step or wander get a level or upright
       // row whatever the slant from first to last.
-      var slanted = len > 0 && deg > CHAIN_AXIS_DEG && deg < 90 - CHAIN_AXIS_DEG &&
+      var slanted = !forceOrtho && len > 0 && deg > CHAIN_AXIS_DEG && deg < 90 - CHAIN_AXIS_DEG &&
         P.every(function(p) {
           return Math.abs((p.x - p0.x) * -dy + (p.y - p0.y) * dx) / len <= len * 0.1;
         });
+      // Lab idea: for 2 diagonal points, pulling outside their bounding box
+      // lets you pull a horizontal or vertical projection; inside stays slanted.
+      if (slanted && P.length === 2) {
+        var outX2 = Math.max(minX - pt.x, pt.x - maxX, 0);
+        var outY2 = Math.max(minY - pt.y, pt.y - maxY, 0);
+        if (outX2 > 0 || outY2 > 0) slanted = false;
+      }
       if (slanted) {
         ux = dx / len; uy = dy / len;
       } else {
@@ -26536,10 +26989,12 @@
       try { scale = this._markerScale() || 1; } catch (_) { scale = 1; }
       var lo = Math.min.apply(null, along), hi = Math.max.apply(null, along);
       var mag = null;
-      try {
-        mag = this._dimLineMagnet({ image_idx: p0.imageIdx },
-          [p0.x + ux * lo, p0.y + uy * lo], [p0.x + ux * hi, p0.y + uy * hi], nx, ny, c, scale);
-      } catch (_) { mag = null; }
+      if (!skipMagnet) {
+        try {
+          mag = this._dimLineMagnet({ image_idx: p0.imageIdx },
+            [p0.x + ux * lo, p0.y + uy * lo], [p0.x + ux * hi, p0.y + uy * hi], nx, ny, c, scale);
+        } catch (_) { mag = null; }
+      }
       if (mag) {
         c = mag.standoff;
       } else {
@@ -26549,6 +27004,7 @@
       }
       return {
         ux: ux, uy: uy,
+        guide: mag ? mag.guide : null,
         tips: P.map(function(p, i) { return [p.x + nx * (c - across[i]), p.y + ny * (c - across[i])]; }),
         offs: across.map(function(v) { var o = c - v; return Math.abs(o) < 1e-9 ? 0 : o; })
       };
@@ -26579,9 +27035,10 @@
       return out;
     },
 
-    // The draft as it stands: the points and the stretch to the pointer
-    // while picking; the row itself, with its extension lines, while it is
-    // being pulled out.
+    // The draft as it stands: a real live preview of the multi-measurement
+    // (shafts, V-arrowheads, extension lines with overshoot, and active style)
+    // both while picking points and while pulling the row out — no dots and no
+    // dotted rubber-band lines.
     _renderChain: function() {
       var d = this.draftChain;
       if (!d || !d.el) return;
@@ -26592,43 +27049,100 @@
       var px = 2;
       try { px = this._shaftStrokePx({ style: d.style }, LINE_WEIGHT_PX * this._boardLineScale()); } catch (_) { px = 2; }
       var C = function(p) { return self._imageToContainer({ x: p[0], y: p[1], imageIdx: d.points[0].imageIdx }); };
-      var line = function(p, q, w, dash) {
-        var a = C(p), b = C(q);
-        var ln = svgEl("line", {
-          x1: a.x, y1: a.y, x2: b.x, y2: b.y,
-          stroke: "currentColor", fill: "none", "stroke-linecap": "round", "stroke-width": w
-        });
-        if (dash) ln.setAttribute("stroke-dasharray", dash);
-        g.appendChild(ln);
-      };
-      var dot = function(p, r) {
-        var c = C(p);
-        g.appendChild(svgEl("circle", { cx: c.x, cy: c.y, r: r || Math.max(3, px * 1.4), fill: "currentColor", stroke: "none" }));
+      var draftFake = { kind: "dimension", style: d.style };
+      var styleStroke = function(el, withDash, soft) {
+        if (typeof self._applyShaftStroke === "function") {
+          self._applyShaftStroke(el, draftFake, px, withDash);
+        } else {
+          el.setAttribute("stroke-width", px);
+        }
+        if (soft && el.style) {
+          var baseOp = (d.style && typeof d.style.opacity === "number") ? d.style.opacity : 1;
+          el.style.strokeOpacity = String(baseOp * 0.65);
+        }
       };
 
-      var pts = d.points.map(function(p) { return [p.x, p.y]; });
+      var drawPreview = function(ptsArr, row, segs, hoverPt) {
+        if (!row) return;
+        var over = DIM_EXT_OVERSHOOT_PX * px / LINE_WEIGHT_PX;
+        row.tips.forEach(function(t, k) {
+          if (!row.offs[k]) return;
+          var from = C(ptsArr[k]), to = C(t);
+          var ex = to.x - from.x, ey = to.y - from.y;
+          var el2 = Math.hypot(ex, ey) || 1;
+          var ln = svgEl("line", {
+            x1: from.x, y1: from.y,
+            x2: to.x + ex / el2 * over, y2: to.y + ey / el2 * over,
+            stroke: "currentColor", fill: "none", "stroke-linecap": "round"
+          });
+          styleStroke(ln, true, !!(hoverPt && k === ptsArr.length - 1));
+          g.appendChild(ln);
+        });
+        var headK = px / LINE_WEIGHT_PX;
+        var headLen = 10 * headK, headHalf = 5 * headK;
+        segs.forEach(function(sg) {
+          var soft = !!(hoverPt && sg.feet &&
+            sg.feet[1][0] === hoverPt.x && sg.feet[1][1] === hoverPt.y);
+          var aC = C(sg.a), bC = C(sg.b);
+          var segShape = {
+            kind: "dimension",
+            style: d.style,
+            metadata: { standoff: sg.standoff, standoff_b: sg.standoff_b }
+          };
+          var ends = typeof self._dimInkEnds === "function"
+            ? self._dimInkEnds(segShape, aC, bC, px)
+            : { a: aC, b: bC };
+          var shaft = svgEl("line", {
+            x1: ends.a.x, y1: ends.a.y, x2: ends.b.x, y2: ends.b.y,
+            stroke: "currentColor", fill: "none"
+          });
+          styleStroke(shaft, true, soft);
+          g.appendChild(shaft);
+          if (typeof self._vArrowPoints === "function") {
+            var arrA = svgEl("polyline", {
+              points: self._vArrowPoints(ends.a, ends.b, headLen, headHalf),
+              stroke: "currentColor", fill: "none", "stroke-linejoin": "round", "stroke-linecap": "round"
+            });
+            styleStroke(arrA, false, soft);
+            g.appendChild(arrA);
+            var arrB = svgEl("polyline", {
+              points: self._vArrowPoints(ends.b, ends.a, headLen, headHalf),
+              stroke: "currentColor", fill: "none", "stroke-linejoin": "round", "stroke-linecap": "round"
+            });
+            styleStroke(arrB, false, soft);
+            g.appendChild(arrB);
+          }
+        });
+      };
 
       if (d.phase === "points") {
-        for (var i = 0; i + 1 < pts.length; i++) line(pts[i], pts[i + 1], px, null);
-        if (d.hover) line(pts[pts.length - 1], [d.hover.x, d.hover.y], Math.max(1, px * 0.6), "4 4");
-        pts.forEach(function(p) { dot(p); });
+        var previewPoints = d.points.slice();
+        var last = d.points[d.points.length - 1];
+        var hoverPt = (d.hover && last && Math.hypot(d.hover.x - last.x, d.hover.y - last.y) > 0.5)
+          ? { x: d.hover.x, y: d.hover.y, imageIdx: last.imageIdx }
+          : null;
+        if (hoverPt) previewPoints.push(hoverPt);
+        if (previewPoints.length < 2) return;
+        var previewDraft = { points: previewPoints };
+        var previewRow = this._chainRow(previewDraft, previewPoints[0], false, true);
+        previewDraft.row = previewRow;
+        drawPreview(
+          previewPoints.map(function(p) { return [p.x, p.y]; }),
+          previewRow,
+          this._chainSegments(previewDraft),
+          hoverPt
+        );
         return;
       }
 
-      var row = d.row;
-      if (row) {
-        // One line through every spot the points come across to, an
-        // extension line from each point, and a mark where it lands.
-        var first = row.tips[0], lo = 0, hi = 0;
-        var at = row.tips.map(function(t) { return (t[0] - first[0]) * row.ux + (t[1] - first[1]) * row.uy; });
-        at.forEach(function(v) { lo = Math.min(lo, v); hi = Math.max(hi, v); });
-        line([first[0] + row.ux * lo, first[1] + row.uy * lo], [first[0] + row.ux * hi, first[1] + row.uy * hi], px, null);
-        row.tips.forEach(function(t, k) {
-          if (row.offs[k]) line(pts[k], t, px, null);
-          dot(t, Math.max(2, px));
-        });
+      if (d.row) {
+        drawPreview(
+          d.points.map(function(p) { return [p.x, p.y]; }),
+          d.row,
+          this._chainSegments(d),
+          null
+        );
       }
-      pts.forEach(function(p) { dot(p); });
     },
 
     // A dimension's own elements, as `_startDimension` builds them, for a
@@ -26660,30 +27174,45 @@
       if (d.el && d.el.parentNode) d.el.parentNode.removeChild(d.el);
       this.draftChain = null;
       this._clearDimHover();
+      if (this._snapGuideEls) this._clearSnapGuides();
       if (!segs.length) return;
 
       var self = this;
       var made = [];
-      segs.forEach(function(sg) {
-        var el = self._newDimensionEl();
-        el.classList.remove("is-draft");
-        // `_finalizeShape` reads the standoff a draft carries.
-        self.draftState = {
-          kind: "dimension",
-          geometry: { a: sg.a, b: sg.b },
-          el: el,
-          style: d.style,
-          metadata: sg.standoff
-            ? { standoff: sg.standoff, standoff_b: sg.standoff_b }
-            : { standoff_b: sg.standoff_b }
-        };
-        self._finalizeShape("dimension", { a: sg.a, b: sg.b }, el, function(shape) { made.push(shape); }, d.style);
-      });
+      var batch = segs.length > 1;
+      if (batch) this._batchingFinalize = true;
+      try {
+        segs.forEach(function(sg) {
+          var el = self._newDimensionEl();
+          el.classList.remove("is-draft");
+          // Clone style per segment so editing one segment never mutates its siblings.
+          var segStyle = d.style ? Object.assign({}, d.style) : d.style;
+          // `_finalizeShape` reads the standoff a draft carries.
+          self.draftState = {
+            kind: "dimension",
+            geometry: { a: sg.a, b: sg.b },
+            el: el,
+            style: segStyle,
+            metadata: sg.standoff
+              ? { standoff: sg.standoff, standoff_b: sg.standoff_b }
+              : { standoff_b: sg.standoff_b }
+          };
+          self._finalizeShape("dimension", { a: sg.a, b: sg.b }, el, function(shape) { made.push(shape); }, segStyle);
+        });
+      } finally {
+        if (batch) this._batchingFinalize = false;
+      }
       this.draftState = null;
       if (!made.length) return;
+      if (batch) {
+        if (typeof this._pushUndoBulkCreate === "function") this._pushUndoBulkCreate(made);
+        if (typeof this._emitChanged === "function") this._emitChanged();
+      }
 
       // The first value opens for typing, as a single dimension's does;
       // Enter or Tab then goes on to the next (see the editor's keys).
+      this._chainRing = made.slice();
+      this._chainIndex = 0;
       this._chainLabels = made.slice(1);
       this._suppressEditDismissUntil = Date.now() + 400;
       this._enterEditMode(made[0]);
@@ -26695,13 +27224,38 @@
     // placed, if there is one and it is still there.
     _chainLabelNext: function() {
       var queue = this._chainLabels;
-      if (!queue || !queue.length) { this._chainLabels = null; return; }
+      if (!queue || !queue.length) { this._chainLabels = null; this._chainRing = null; return; }
       var next = queue.shift();
-      if (!queue.length) this._chainLabels = null;
-      if (!next || !this.shapes || this.shapes.indexOf(next) === -1) { this._chainLabels = null; return; }
+      if (this._chainRing) this._chainIndex = (this._chainIndex || 0) + 1;
+      if (!queue.length) {
+        this._chainLabels = null;
+      }
+      if (!next || !this.shapes || this.shapes.indexOf(next) === -1) {
+        this._chainLabels = null;
+        this._chainRing = null;
+        return;
+      }
       this._suppressEditDismissUntil = Date.now() + 400;
       this._enterEditMode(next);
       this._startTextEdit(next);
+    },
+
+    // Step backward to the previous measurement in the chain (Shift+Tab).
+    _chainLabelPrev: function() {
+      var ring = this._chainRing;
+      if (!ring || !(this._chainIndex > 0)) return false;
+      this._chainIndex -= 1;
+      var prev = ring[this._chainIndex];
+      if (!prev || !this.shapes || this.shapes.indexOf(prev) === -1) {
+        this._chainLabels = null;
+        this._chainRing = null;
+        return false;
+      }
+      this._chainLabels = ring.slice(this._chainIndex + 1);
+      this._suppressEditDismissUntil = Date.now() + 400;
+      this._enterEditMode(prev);
+      this._startTextEdit(prev);
+      return true;
     },
 
     _commitDimension: function(pt) {
@@ -26725,7 +27279,18 @@
       }
       // An arrow settles its head (snap included) at the release point.
       if (this.draftState.kind === "arrow") this._updateDimension(pt);
-      else if (this.draftState.shift) pt = this._constrainShaftPoint(a, pt);
+      else if (this.draftState.shift) {
+        if (this.draftState.kind === "dimension" && this.draftState.chain) {
+          pt = this._lockAxisFromOrigin
+            ? this._lockAxisFromOrigin(a, pt, this.draftState._axisLock || (this.draftState._axisLock = { axis: null }))
+            : this._constrainAxisPoint(a, pt);
+        } else {
+          pt = this._constrainShaftPoint(a, pt);
+        }
+        if (this.draftState.kind === "dimension") {
+          this._dimDraftChain(this.draftState, a, pt);
+        }
+      }
       // A measurement released beside a neighbour's measured point ends on
       // it, as the draft showed.
       else if (this.draftState.kind === "dimension") {
@@ -27950,7 +28515,7 @@
     _labelInkShift: function(shape, M) {
       var place = this._labelPlace(shape);
       if (place === "on" || !M || M.empty) return 0;
-      var above = place === "above";
+      var above = place === "above" || !!(this._labelFlippedToLine && this._labelFlippedToLine(shape));
       var keep = M.pad * 0.35;
       var boxInk = (above ? M.met.desc : M.met.asc) * M.fontPx;
       var ink = boxInk;
@@ -28179,6 +28744,12 @@
           // rider, anywhere (and out of any alignment) for the rest.
           if (self._labelRidesShaft(shape.kind)) {
             self._dragShaftLabel(shape, pt);
+            var dimGuides = [self._dimGuide, self._dimMidTick].filter(Boolean);
+            if (dimGuides.length && typeof self._renderSnapGuides === "function") {
+              self._renderSnapGuides(dimGuides);
+            } else if (self._snapGuideEls) {
+              self._clearSnapGuides();
+            }
           } else {
             shape.metadata = Object.assign({}, shape.metadata || {}, {
               title_box: { x: startLabel.x + dx, y: startLabel.y + dy, w: startLabel.w, h: startLabel.h },
@@ -28209,6 +28780,9 @@
         document.removeEventListener("pointercancel", onUp, true);
         self._resumeMidpointHighlight();
         if (self.svg) self.svg.classList.remove("is-over-text-frame");
+        self._dimGuide = null;
+        self._dimMidTick = null;
+        if (self._snapGuideEls) self._clearSnapGuides();
         self._dimFollowEnd();
         if (moved && shape.uuid) {
           self._emitChanged();
@@ -29665,6 +30239,11 @@
           self._commitTextEdit();
           // A chain just placed: on to the next measurement's value.
           self._chainLabelNext();
+        } else if (e.key === "Tab" && e.shiftKey &&
+            self._chainRing && self._chainIndex > 0) {
+          e.preventDefault();
+          self._commitTextEdit();
+          self._chainLabelPrev();
         } else if (e.key === "Tab" && self._chainLabels && self._chainLabels.length) {
           e.preventDefault();
           self._commitTextEdit();
@@ -29673,6 +30252,7 @@
           e.preventDefault();
           // Escape stops the walk along a chain as well.
           self._chainLabels = null;
+          self._chainRing = null;
           self._cancelTextEdit();
         }
       });
@@ -29697,6 +30277,8 @@
             // below, which knows where the press landed; this one is
             // only a backstop for focus leaving the page.
             if (self._textEditor.chromeSinceFocus && (!a || a === document.body)) return;
+            self._chainLabels = null;
+            self._chainRing = null;
             self._commitTextEdit();
           }
         }, 0);
@@ -29811,6 +30393,8 @@
           self._drawSuppressedUntilDrag = false;
           self._pressCommittedText = false;
         }, 0);
+        self._chainLabels = null;
+        self._chainRing = null;
         self._commitTextEdit();
       };
       document.addEventListener("pointerdown", self._textEditOutsideDown, true);
@@ -30088,6 +30672,14 @@
     // did its job. The NEXT click away deselects.
     _keepOrDropSelection: function(shape) {
       this._suppressEditDismissUntil = Date.now() + 400;
+      var walkingChain = !!(this._chainLabels && this._chainLabels.length);
+      if (!walkingChain && shape && this._dimGroupOf) {
+        var dimGroup = this._dimGroupOf(shape);
+        if (dimGroup.length > 1) {
+          this._selectDimGroup(dimGroup);
+          return;
+        }
+      }
       if (this.editingShape === shape) {
         // Already in edit mode (the created-flow: selected, then the
         // editor on top) — but the editor's lifetime may have torn the
@@ -30213,9 +30805,10 @@
       this._renderShape(shape);
       if (this._isStrokeShape(kind)) this._applyLineParams(el, style, this._markerScale());
       this._attachShapeInteractions(shape);
-      this._pushUndoCreate(shape);
-
-      this._emitChanged();
+      if (!this._batchingFinalize) {
+        this._pushUndoCreate(shape);
+        this._emitChanged();
+      }
 
       // Swallow Fresco's next `tap` (Fresco >= 0.5.9). The OS-
       // synthesized mousedown/mouseup that follows a drag's
@@ -30330,6 +30923,8 @@
       }
       this.draftChain = null;
       this._chainLabels = null;
+      this._chainRing = null;
+      if (this._snapGuideEls) this._clearSnapGuides();
       if (this.draftCallout && this.draftCallout.el && this.draftCallout.el.parentNode) {
         this.draftCallout.el.parentNode.removeChild(this.draftCallout.el);
       }
@@ -31803,7 +32398,7 @@
     _syncDraftHandles: function() {
       var d = this._draftActive();
       if (!d) {
-        if (!this.editingShape) this._removeHandles();
+        if (!this.editingShape && !this._dimGroupHandlesActive) this._removeHandles();
         return;
       }
       // A draft waiting for its second click shows only its preview. Its
@@ -31815,7 +32410,7 @@
       // flashed for a moment on every click. They come once the press has
       // travelled far enough to be a drag (see `_onPointerMove`).
       if (d.armed || (d.kind !== "polygon" && !d.pulled)) {
-        if (!this.editingShape) this._removeHandles();
+        if (!this.editingShape && !this._dimGroupHandlesActive) this._removeHandles();
         return;
       }
       // Recreate (rather than reposition) because polygon clicks grow
@@ -31826,6 +32421,17 @@
     },
 
     _positionAllHandles: function(shape) {
+      if (this._dimGroupHandlesActive && this.handles && this.handles.length) {
+        var selfG = this;
+        this.handles.forEach(function(h) {
+          var sp = h && h._dimSpec;
+          if (!sp) return;
+          var pts = selfG._handlePositions(sp.shape);
+          if (pts && pts[sp.end]) selfG._positionHandle(h, pts[sp.end]);
+        });
+        this._syncGrabRadii(this.handles, this.midpointHandles);
+        return;
+      }
       // The card's `⋯` rides its top-right corner, so it moves with every
       // pan, zoom and resize the handles do.
       this._positionLinkMenu();
@@ -31941,6 +32547,8 @@
     },
 
     _removeHandles: function() {
+      this._dimGroupHandlesActive = false;
+      this._dimGroupHandled = null;
       var self = this;
       (this.handles || []).forEach(function(h) { self._dropHandleEl(h); });
       this.handles = [];
@@ -32278,7 +32886,8 @@
 
     // Whether a press on one of this shape's handles belongs to the armed
     // tool instead: the dimension tool on a measurement, with nothing
-    // already being drawn.
+    // already being drawn. (dimension_chain keeps handles draggable so you
+    // can adjust a placed chain's dots without switching to the cursor.)
     _handlePressDraws: function(shape) {
       return !!(this.annotationMode && this.activeTool === "dimension" &&
         shape && shape.kind === "dimension" && !this.draftState);
@@ -32630,12 +33239,24 @@
       }
       var startPt = self._toImage(e);
       var dragged = false;
+      // Immutable pickup point for Shift axis-locking on a dimension handle —
+      // captured once here before drag mutations rewrite `metadata.standoff_b`.
+      self._dimHandleShift = null;
+      if (shape.kind === "dimension" && (idx === 0 || idx === 1)) {
+        var sm0 = self._dimMeasured(shape, startGeom);
+        var origFoot = sm0
+          ? (idx === 0 ? { x: sm0.a.x, y: sm0.a.y } : { x: sm0.b.x, y: sm0.b.y })
+          : { x: idx === 0 ? startGeom.a[0] : startGeom.b[0], y: idx === 0 ? startGeom.a[1] : startGeom.b[1] };
+        self._dimHandleShift = { origin: origFoot, axis: null };
+      }
+      var lastMoveEv = null;
       // A turned box resizes in its own frame (see `_recenterRotated`).
       var dragRot = self._shapeRot(shape);
       var dragC0 = dragRot ? self._rotCenter(shape) : null;
       var startPtL = dragRot ? self._rotatePoint(startPt, dragC0.x, dragC0.y, -dragRot) : startPt;
 
       function onMove(ev) {
+        lastMoveEv = ev;
         var ptW = self._toImage(ev);
         var pt = dragRot ? self._rotatePoint(ptW, dragC0.x, dragC0.y, -dragRot) : ptW;
         if (!dragged) {
@@ -32661,6 +33282,8 @@
         self._renderShape(shape);
         self._positionAllHandles(shape);
         if (pointStart) self._syncPointSize();
+        if (self._dimFootGuide) self._renderSnapGuides([self._dimFootGuide]);
+        else if (self._snapGuideEls) self._clearSnapGuides();
         self._loupeTrack(ev);
       }
       function onUp(ev) {
@@ -32670,6 +33293,11 @@
         handleEl.removeEventListener("pointercancel", onUp);
         try { handleEl.releasePointerCapture(ev.pointerId); } catch (_) {}
         self._loupeEnd();
+        self._dimFootGuide = null;
+        if (self._snapGuideEls) self._clearSnapGuides();
+        document.removeEventListener("keydown", onShiftKey, true);
+        document.removeEventListener("keyup", onShiftKey, true);
+        self._dimHandleShift = null;
         self._resumeMidpointHighlight();
         // Measurements joined to a dragged end went with it.
         self._dimFollowEnd();
@@ -32720,6 +33348,18 @@
         }
         self._showTooltipFor(shape);
       }
+      function onShiftKey(ke) {
+        if (ke.key !== "Shift" || !dragged || !lastMoveEv) return;
+        onMove({
+          clientX: lastMoveEv.clientX,
+          clientY: lastMoveEv.clientY,
+          pointerId: lastMoveEv.pointerId,
+          pointerType: lastMoveEv.pointerType,
+          shiftKey: ke.type === "keydown"
+        });
+      }
+      document.addEventListener("keydown", onShiftKey, true);
+      document.addEventListener("keyup", onShiftKey, true);
       handleEl.addEventListener("pointermove", onMove);
       handleEl.addEventListener("pointerup", onUp);
       handleEl.addEventListener("pointercancel", onUp);
@@ -32904,6 +33544,18 @@
       if (shape.kind === "dimension" && !e.altKey) {
         var extEnd = this._dimExtAt(shape, this._toImage(e));
         if (extEnd != null) { this._startDimExtDrag(shape, extEnd, e); return; }
+      }
+      // A multi-measurement row selects and moves as one cohesive piece.
+      var dimGroup = this._dimGroupOf ? this._dimGroupOf(shape) : [shape];
+      if (dimGroup.length > 1) {
+        if (e.altKey) {
+          var selfClone = this;
+          var clones = dimGroup.map(function(s) { return selfClone._cloneShapeInPlace(s); }).filter(Boolean);
+          if (clones.length) dimGroup = clones;
+        }
+        this._selectDimGroup(dimGroup);
+        this._startMultiShapeMove(dimGroup[0], e);
+        return;
       }
       // Alt-grab drags a COPY — the tldraw/Figma duplication gesture. The
       // clone is created in place before the drag starts, so the rest of
@@ -33325,12 +33977,49 @@
           // safe (no need for the delta math callouts use). Shared
           // between dimension + line — same two-endpoint geometry.
           var dimGeom = startGeom;
-          // A measured point joins a neighbouring measurement's.
-          if (shape.kind === "dimension") pt = this._dimPointMagnet(shape, pt);
-          // One of a row: its line stays where it is, and the point goes
-          // to the pointer on an extension line of whatever length.
-          if (this._dimIsRow(shape) && (idx === 0 || idx === 1)) {
-            this._dimEndBegin(shape, idx, startGeom);
+          var startM = shape.kind === "dimension" ? this._dimMeasured(shape, startGeom) : null;
+          var isRowOrJoined = shape.kind === "dimension" && (idx === 0 || idx === 1) &&
+            (this._dimIsRow(shape) || (this._dimLinked && this._dimLinked(shape, idx, startGeom).length > 0));
+          // Start tracking linked neighbours BEFORE point-magnetizing so the
+          // dragged end never sticks back onto its own linked neighbour.
+          if (isRowOrJoined) this._dimEndBegin(shape, idx, startGeom);
+          var shiftState = shape.kind === "dimension" ? this._dimHandleShift : null;
+          if (!freeform && shiftState) shiftState.axis = null;
+          this._dimFootGuide = null;
+          if (freeform) {
+            if (shape.kind === "dimension") {
+              // Shift on a measure-point dot locks strictly horizontally or
+              // vertically from the immutable point where it was picked up,
+              // staying on that axis until returning near the pickup centerline.
+              var startFoot = (shiftState && shiftState.origin) ||
+                (startM ? (idx === 0 ? startM.a : startM.b)
+                        : { x: idx === 0 ? dimGeom.a[0] : dimGeom.b[0], y: idx === 0 ? dimGeom.a[1] : dimGeom.b[1] });
+              pt = this._lockAxisFromOrigin
+                ? this._lockAxisFromOrigin(startFoot, pt, shiftState)
+                : this._constrainAxisPoint(startFoot, pt);
+              // Still magnetize along the free axis to sibling dots' heights.
+              if (this._dimFootHeightMagnet) {
+                pt = this._dimFootHeightMagnet(shape, idx, startGeom, pt, shiftState && shiftState.axis);
+              }
+            } else {
+              var otherEnd = idx === 0
+                ? { x: dimGeom.b[0], y: dimGeom.b[1] }
+                : { x: dimGeom.a[0], y: dimGeom.a[1] };
+              pt = this._constrainShaftPoint(otherEnd, pt);
+            }
+          } else if (shape.kind === "dimension") {
+            // A measured point joins a neighbouring measurement's, or aligns
+            // to the height/level of sibling dots in the same measurement.
+            var rawPt = pt;
+            pt = this._dimPointMagnet(shape, pt);
+            if (pt === rawPt && this._dimFootHeightMagnet) {
+              pt = this._dimFootHeightMagnet(shape, idx, startGeom, pt, null);
+            }
+          }
+          // One of a row (or joined end-to-end): its line stays where it is,
+          // and the point goes to the pointer on an extension line of
+          // whatever length.
+          if (isRowOrJoined) {
             this._dimEndApply(pt, true);
             break;
           }
@@ -33606,6 +34295,37 @@
       this._refreshUndoButtons();
     },
 
+    // Multi-shape create op (e.g. a placed dimension chain): one undo
+    // removes every segment, one redo restores them all.
+    _pushUndoBulkCreate: function(shapes) {
+      if (!shapes || !shapes.length) return;
+      this._undoStack = this._undoStack || [];
+      this._redoStack = this._redoStack || [];
+      function clone(v) {
+        if (v == null) return v;
+        try { return JSON.parse(JSON.stringify(v)); } catch (_) { return v; }
+      }
+      var items = [];
+      shapes.forEach(function(shape) {
+        if (!shape || !shape.uuid) return;
+        var snapshot = {
+          kind: shape.kind,
+          geometry: clone(shape.geometry),
+          style: clone(shape.style),
+          metadata: clone(shape.metadata),
+          originalUuid: shape.uuid
+        };
+        if (typeof shape.image_idx === "number") snapshot.image_idx = shape.image_idx;
+        if (typeof shape.image_id === "string") snapshot.image_id = shape.image_id;
+        items.push({ snapshot: snapshot, liveUuid: shape.uuid });
+      });
+      if (!items.length) return;
+      this._undoStack.push({ type: "bulk_create", items: items });
+      if (this._undoStack.length > this._undoStackLimit) this._undoStack.shift();
+      this._redoStack = [];
+      this._refreshUndoButtons();
+    },
+
     // Shared deletion path for history ops (undo-of-create, redo-of-
     // delete): drop the live shape without recording a new history entry.
     _removeShapeForHistory: function(uuid) {
@@ -33635,6 +34355,14 @@
           var uuid = self._recreateFromSnapshot(item.snapshot);
           item.liveUuid = uuid;
         });
+        this._redoStack.push(op);
+      } else if (op.type === "bulk_create") {
+        var selfC = this;
+        op.items.forEach(function(item) {
+          selfC._removeShapeForHistory(item.liveUuid);
+          item.liveUuid = null;
+        });
+        this._emitChanged();
         this._redoStack.push(op);
       } else if (op.type === "create") {
         this._removeShapeForHistory(op.item.liveUuid);
@@ -33680,6 +34408,12 @@
           item.liveUuid = null;
         });
         self._emitChanged();
+        this._undoStack.push(op);
+      } else if (op.type === "bulk_create") {
+        var selfR = this;
+        op.items.forEach(function(item) {
+          item.liveUuid = selfR._recreateFromSnapshot(item.snapshot);
+        });
         this._undoStack.push(op);
       } else if (op.type === "create") {
         op.item.liveUuid = this._recreateFromSnapshot(op.item.snapshot);
@@ -33744,6 +34478,8 @@
         // need to reflect, not just their positions.
         if (this.freehandEditor) this._renderFreehandEditor(shape);
         else this._positionAllHandles(shape);
+      } else if (this._dimGroupHandlesActive) {
+        this._positionAllHandles(null);
       }
       if (this.editingTitleShape === shape) this._positionAllTitleHandles(shape);
 

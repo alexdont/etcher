@@ -33,6 +33,7 @@ function layer(extra) {
     _dimClampT: (s, g, t) => t,
     _labelFollowsLine: extract("_labelFollowsLine"),
     _shaftLabelDeg: extract("_shaftLabelDeg"),
+    _labelFlippedToLine: extract("_labelFlippedToLine"),
     _labelRot: extract("_labelRot"),
     _isTextKind: (k) => k === "text" || k === "callout",
     _isBoxRotatable: () => false,
@@ -73,6 +74,19 @@ const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-6, `${msg}: ${a} vs $
 
   assert.strictEqual(L._labelRot(dim([0, 0], [10, 10])), 0, "an upright value is not turned");
   near(L._labelRot(dim([0, 0], [10, 10], { title_follow: "line" })), 45, "one set to follow turns as far as its line");
+  // Vertical line: above sits left at -90 (baseline toward the line);
+  // below sits right and flips to +90 so its baseline also faces the line.
+  near(L._labelRot(dim([0, 0], [0, 10], { title_place: "above", title_follow: "line" })), -90, "vertical above faces right toward the line");
+  near(L._labelRot(dim([0, 0], [0, 10], { title_place: "below", title_follow: "line" })), 90, "vertical below flips to face left toward the line");
+  near(L._labelRot(dim([0, 10], [0, 0], { title_place: "below", title_follow: "line" })), 90, "…whichever way it was drawn");
+  near(L._labelRot(dim([0, 0], [0, 10], { title_place: "on", title_follow: "line" })), -90, "on a vertical line stays bottom to top");
+  near(L._labelRot(dim([0, 0], [10, 0], { title_place: "below", title_follow: "line" })), 0, "horizontal below never flips upside down");
+  near(L._labelRot(dim([0, 0], [10, 10], { title_place: "below", title_follow: "line" })), 45, "diagonal below never flips upside down");
+  // Near-vertical (within 5° of vertical) also faces the line when set below.
+  assert.strictEqual(L._labelFlippedToLine(dim([0, 0], [1, 30], { title_place: "below", title_follow: "line" })), true, "near-vertical below flips toward the line");
+  assert.ok(L._labelRot(dim([0, 0], [1, 30], { title_place: "below", title_follow: "line" })) < -90, "slightly tilted right-leaning vertical flips to bottom-to-top");
+  // On a quarter-turned board, a level image line is seen vertical and flips too.
+  near(turned._labelRot(dim([0, 0], [10, 0], { title_place: "below", title_follow: "line" })) + 90, 90, "turned-board vertical below faces the line on screen");
 }
 
 // ── stepping off the line ─────────────────────────────────────────────────
@@ -97,6 +111,8 @@ const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-6, `${msg}: ${a} vs $
   near(m.x, -(20 + 1 + 0.4), "upright, above a vertical line: left, by half its width"); near(m.y, 50, "…level with the middle");
   m = at(dim([0, 0], [0, 100], { title_place: "above", title_follow: "line" }));
   near(m.x, -(5 + 1 + 0.4), "along the line: by half its height");
+  m = at(dim([0, 0], [0, 100], { title_place: "below", title_follow: "line" }));
+  near(m.x, 5 + 1 + 0.4, "vertical below still steps to the right side of the line");
 
   // The spot along the line is still `title_offset`.
   m = at(dim([0, 0], [100, 0], { title_place: "above" }, { title_offset: 0.25 }));
@@ -130,6 +146,9 @@ const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-6, `${msg}: ${a} vs $
   near(run(measuring(14, 5), { title_place: "above" }), 4 - 1.4, "words with tails keep the room their tails need");
   near(run(measuring(14, 0), { title_place: "below" }), -(4 + 1 - 1.4), "below: up, by the pad and what the letters leave above");
   near(run(measuring(15, 0), { title_place: "below" }), -(4 - 1.4), "tall letters keep theirs");
+  // Vertical below flipped 180° has its baseline (bottom) facing the line,
+  // so it closes the descender room like "above" does.
+  near(eval("(" + shift.toString() + ")").call(measuring(14, 0), dim([0, 0], [0, 10], { title_place: "below", title_follow: "line" }), M), 4 + 5 - 1.4, "flipped vertical below closes its baseline gap toward the line");
   // With nothing to measure with, only the pad closes.
   near(run(layer({ _measureCanvas: { getContext: () => { throw new Error("no canvas"); } } }), { title_place: "above" }), 4 - 1.4, "no canvas: the pad alone");
   assert.strictEqual(eval("(" + shift.toString() + ")").call(layer(), dim([0, 0], [10, 0], { title_place: "above" }), Object.assign({}, M, { empty: true })), 0, "nothing typed, nothing moved");
@@ -150,6 +169,7 @@ const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-6, `${msg}: ${a} vs $
 
   const shown = extract("_measureDefaultsShown");
   assert.strictEqual(shown.call({ activeTool: "dimension", selectedShapes: [] }), true, "the dimension tool sets the next one");
+  assert.strictEqual(shown.call({ activeTool: "dimension_chain", selectedShapes: [] }), true, "so does the multi-measurement tool");
   assert.strictEqual(shown.call({ activeTool: "measure", selectedShapes: [] }), true, "so does the laser measure");
   assert.strictEqual(shown.call({ activeTool: "line", selectedShapes: [] }), false, "no other tool offers it");
   assert.strictEqual(shown.call({ activeTool: null, selectedShapes: [] }), false, "nor the cursor");
@@ -157,7 +177,7 @@ const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-6, `${msg}: ${a} vs $
   // Setting a value: on the shapes, one undo step each, and announced.
   const set = extract("_setMeasureLabel");
   const prefs = {}, undo = [], rendered = [];
-  let emitted = 0;
+  let emitted = 0, titleHandlesPositioned = 0, draftsRestyled = 0;
   const P = {
     selectedShapes: [d],
     _measureTargetShapes: targets,
@@ -165,6 +185,8 @@ const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-6, `${msg}: ${a} vs $
     _setPref: (k, v) => { prefs[k] = v; },
     _snapshotShape: (s) => JSON.parse(JSON.stringify(s.style)),
     _renderShape: (s) => rendered.push(s),
+    _positionAllTitleHandles: () => { titleHandlesPositioned += 1; },
+    _restyleDrafts: () => { draftsRestyled += 1; },
     _pushUndo: (id, before, after) => undo.push([id, before, after]),
     _emitChanged: () => { emitted += 1; },
     _syncMeasureRow() {}, _syncStyleChips() {},
@@ -187,6 +209,29 @@ const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-6, `${msg}: ${a} vs $
   set.call(P, "place", "below");
   assert.deepStrictEqual(prefs, { measure_follow: "line", measure_place: "below" }, "with none in focus it is the default being set");
   assert.strictEqual(emitted, 2, "…and nothing on the board changed");
+  assert.strictEqual(draftsRestyled, 1, "an in-progress draft picks up the new default");
+
+  // With a label focused (title-edit mode), changing Pos moves its handles too.
+  P.editingTitleShape = d;
+  set.call(P, "place", "above");
+  assert.strictEqual(titleHandlesPositioned, 1, "title handles follow the moved/rotated label");
+  P.editingTitleShape = null;
+
+  // Freshly placed chain: while typing into segment 1, Pos/params/font target the whole chain.
+  const d2 = dim([10, 0], [20, 0]);
+  const chainCtx = {
+    _textEditor: { shape: d },
+    _chainRing: [d, d2],
+    _freshShape: d,
+    editingShape: d,
+    selectedShapes: [],
+    _isStrokeShape: () => false,
+    _isShaftKind: (k) => k === "dimension"
+  };
+  assert.deepStrictEqual(targets.call(chainCtx), [d, d2], "Pos targets every segment of a freshly placed chain");
+  assert.deepStrictEqual(extract("_paramsTargetShapes").call(chainCtx), [d, d2], "stroke params target every segment of a freshly placed chain");
+  assert.deepStrictEqual(extract("_fontTargetShapes").call(chainCtx), [d, d2], "font/label controls target every segment of a freshly placed chain");
+  assert.strictEqual(extract("_freshTargets").call(chainCtx, [d, d2]), true, "tuning a freshly placed chain also updates the defaults");
 
   // The next measurement starts that way; nothing else does.
   const fresh = extract("_styleForNewShape");

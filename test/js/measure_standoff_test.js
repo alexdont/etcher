@@ -876,4 +876,297 @@ const nearPt = (p, x, y, msg) => { near(p[0] !== undefined ? p[0] : p.x, x, msg 
   assert.strictEqual(scaled({ g: sn.g, meta: { standoff: -100 } }, M, true), null, "nothing of its own to keep at b");
 }
 
+// ── zero-standoff end draws no dot, Shift locks H/V from extension lines ──
+{
+  const L = layer({
+    _constrainAxisPoint: extract("_constrainAxisPoint"),
+    _constrainShaftPoint: extract("_constrainShaftPoint"),
+    _applyShaftStroke(el, s, w) { el.attrs["stroke-width"] = w; }
+  });
+  const syncExt = extract("_syncDimExtensions");
+  const inkEnds = extract("_dimInkEnds");
+  global.svgEl = (tag, attrs) => {
+    const n = {
+      tag, attrs: Object.assign({}, attrs), cls: new Set(), parentNode: null,
+      setAttribute(k, v) { this.attrs[k] = v; },
+      classList: { add: (c) => n.cls.add(c) }
+    };
+    return n;
+  };
+  const g = {
+    kids: [{ tag: "shaft" }],
+    get firstChild() { return g.kids[0]; },
+    insertBefore(n, ref) { g.kids.splice(g.kids.indexOf(ref), 0, n); n.parentNode = g; },
+    removeChild(n) { g.kids.splice(g.kids.indexOf(n), 1); n.parentNode = null; },
+    querySelectorAll: (sel) => g.kids.filter((k) => k.cls && k.cls.has(sel.slice(1)))
+  };
+  const half = shape("dimension", [0, 0], [100, 0], { standoff_b: -60 });
+  syncExt.call(L, half, g, { x: 0, y: 0 }, { x: 100, y: 0 }, 2);
+  assert.strictEqual(g.querySelectorAll(".etcher-dim-ext").length, 1, "only the non-zero end gets an extension line (no dot on the zero end)");
+  const ie = inkEnds.call(L, half, { x: 0, y: 0 }, { x: 100, y: 0 }, 4);
+  nearPt(ie.a, 0, 0, "zero-standoff end is not inset");
+  nearPt(ie.b, 98, 0, "stood-off end is inset");
+
+  // Shift from an extension line locks strictly H or V and keeps the standoff.
+  const upd = extract("_updateDimension");
+  const ds = {
+    kind: "dimension",
+    anchor: { x: 200, y: -30 },
+    chain: { x: 0, y: 30 },
+    shift: true,
+    geometry: { a: [200, -30], b: [200, -30] },
+    el: null,
+    metadata: {}
+  };
+  const UL = layer({
+    draftState: ds,
+    _constrainAxisPoint: extract("_constrainAxisPoint"),
+    _constrainShaftPoint: extract("_constrainShaftPoint"),
+    _syncDimMagnetDot() {},
+    _renderShape() {},
+    _positionAllHandles() {}
+  });
+  upd.call(UL, { x: 340, y: -15 });
+  nearPt(ds.geometry.b, 340, -30, "Shift locks strictly horizontal from the extension line");
+  near(ds.metadata.standoff, -30, "and keeps the extension line's standoff");
+  upd.call(UL, { x: 215, y: 90 });
+  nearPt(ds.geometry.b, 200, 90, "or strictly vertical");
+  assert.strictEqual(ds.metadata.standoff, undefined, "drawn along the extension line: plain vertical measurement");
+
+  // Two-click placement settles snapping, row-chaining and Shift too.
+  const placeArmed = extract("_placeArmedDraft");
+  const committed = [];
+  const nb = Object.assign(shape("dimension", [100, -60], [200, -60], { standoff: -60 }), { uuid: "nb" });
+  const PL = layer({
+    shapes: [nb],
+    draftState: { kind: "dimension", armed: true, anchor: { x: 200, y: -60 }, chain: { x: 0, y: 60 }, metadata: {} },
+    _armedShift: false,
+    _isTooCloseToPlace: () => false,
+    _constrainAxisPoint: extract("_constrainAxisPoint"),
+    _constrainShaftPoint: extract("_constrainShaftPoint"),
+    _shaftGeometry: (a, p) => ({ a: [a.x, a.y], b: [p.x, p.y] }),
+    _commitShaftDraft(geom) { committed.push({ geom, meta: this.draftState.metadata }); }
+  });
+  placeArmed.call(PL, { x: 320, y: -55 });
+  nearPt(committed[0].geom.b, 320, -60, "two-click snaps onto the neighbour's row");
+  near(committed[0].meta.standoff, -60, "and keeps the standoff");
+
+  // Handle drag with Shift on a stood-off dimension locks H/V from the starting foot,
+  // and hand-made joined rows move together when dragging their shared point.
+  const applyDrag = extract("_applyHandleDrag");
+  const h1 = Object.assign(shape("dimension", [0, -60], [100, -60], { standoff: -60 }), { uuid: "h1" });
+  const h2 = Object.assign(shape("dimension", [100, -60], [200, -60], { standoff: -60 }), { uuid: "h2" });
+  const HL = layer({
+    shapes: [h1, h2],
+    _constrainAxisPoint: extract("_constrainAxisPoint"),
+    _constrainShaftPoint: extract("_constrainShaftPoint")
+  });
+  applyDrag.call(HL, h1, 1, { x: 112, y: 40 }, { a: [0, -60], b: [100, -60] }, { x: 100, y: 0 }, true);
+  nearPt(HL._dimMeasured(h1).b, 100, 40, "Shift locks the extension foot strictly vertically");
+  nearPt(HL._dimMeasured(h2).a, 100, 40, "and the hand-made joined neighbour moves with it");
+
+  // dimension_chain keeps handles draggable and allows same-tool grabbing
+  // of existing dimensions (including their extended legs).
+  const draws = extract("_handlePressDraws");
+  assert.strictEqual(draws.call({ annotationMode: true, activeTool: "dimension_chain" }, { kind: "dimension" }), false);
+  const armedEdits = extract("_armedToolEdits");
+  assert.strictEqual(armedEdits.call({ activeTool: "dimension_chain", _armedFocusBars: () => false }, h1), true);
+  const grabTarget = extract("_sameToolGrabTarget");
+  const GL = layer({
+    activeTool: "dimension_chain",
+    shapes: [h1, h2],
+    selectedShapes: [h1, h2],
+    _liveFocus: () => [h1, h2],
+    _shapeContainsPoint: () => true,
+    _armedToolEdits: armedEdits,
+    _armedFocusBars: () => false,
+    _isInSelection: (s) => s === h1 || s === h2,
+    _screenPerImagePx: () => 1
+  });
+  assert.strictEqual(grabTarget.call(GL, { x: 100, y: -30 }), h2, "dimension_chain grabs an extended leg directly");
+}
+
+// ── multi-measurements select, box-select and hover as one cohesive piece ─
+{
+  const mkEl = () => {
+    const cls = new Set();
+    return { classList: { add: (c) => cls.add(c), remove: (c) => cls.delete(c), contains: (c) => cls.has(c) } };
+  };
+  const d1 = Object.assign(shape("dimension", [0, -60], [100, -60], { standoff: -60, standoff_b: -60 }), { uuid: "d1", el: mkEl() });
+  const d2 = Object.assign(shape("dimension", [100, -60], [200, -60], { standoff: -60, standoff_b: -60 }), { uuid: "d2", el: mkEl() });
+  const d3 = Object.assign(shape("dimension", [200, -60], [300, -60], { standoff: -60, standoff_b: -60 }), { uuid: "d3", el: mkEl() });
+  const solo = Object.assign(shape("dimension", [0, 100], [100, 100]), { uuid: "solo", el: mkEl() });
+
+  const C = layer({
+    annotationMode: true,
+    shapes: [d1, d2, d3, solo],
+    selectedShapes: [],
+    _shapeRot: () => 0,
+    _shapeBBoxImagePx: extract("_shapeBBoxImagePx"),
+    _dimGroupOf: extract("_dimGroupOf"),
+    _selectDimGroup: extract("_selectDimGroup"),
+    _shapesInBox: extract("_shapesInBox"),
+    _onShapeTap: extract("_onShapeTap"),
+    _setHoveredShape: extract("_setHoveredShape"),
+    _tooltipDocked: () => false,
+    _hoverAllowed: () => true,
+    _armedFocusBars: () => false,
+    _refreshImageRing() {},
+    _refreshMediaChrome() {},
+    _syncConnectorDots() {},
+    _hoverTooltip() {},
+    _cancelTooltipOpen() {},
+    _scheduleHideTooltip() {},
+    _exitEditMode() { this.editingShape = null; },
+    _exitTitleEditMode() {},
+    _clearSelection() { this.selectedShapes = []; },
+    _addToSelection(s) { if (this.selectedShapes.indexOf(s) === -1) this.selectedShapes.push(s); },
+    _enterEditMode(s) { this.editingShape = s; },
+    _syncStyleInspector() {},
+    _syncActionBar() {}
+  });
+
+  // Clicking one segment selects the entire chain as one cohesive piece.
+  C._onShapeTap(d2);
+  assert.deepStrictEqual(C.selectedShapes.map((s) => s.uuid).sort(), ["d1", "d2", "d3"], "clicking one segment selects the whole chain");
+  assert.strictEqual(C.editingShape, null, "whole chain selected as a group, not single-segment edit");
+
+  // Clicking a standalone dimension still enters single edit mode.
+  C._clearSelection();
+  C._onShapeTap(solo);
+  assert.strictEqual(C.editingShape, solo, "standalone dimension enters edit mode");
+
+  // Box-selecting even just one corner of d1 selects the entire chain [d1, d2, d3].
+  const boxed = C._shapesInBox({ x1: -5, y1: -65, x2: 10, y2: -55 });
+  assert.deepStrictEqual(boxed.map((s) => s.uuid).sort(), ["d1", "d2", "d3"], "box-select touching one segment selects the whole chain");
+
+  // Hovering one segment highlights the whole chain, and leaving clears all of them.
+  C._setHoveredShape(d1, false);
+  assert.strictEqual(d1.el.classList.contains("is-hovered"), true);
+  assert.strictEqual(d2.el.classList.contains("is-hovered"), true);
+  assert.strictEqual(d3.el.classList.contains("is-hovered"), true);
+  assert.strictEqual(solo.el.classList.contains("is-hovered"), false);
+  C._setHoveredShape(null, false);
+  assert.strictEqual(d1.el.classList.contains("is-hovered"), false);
+  assert.strictEqual(d2.el.classList.contains("is-hovered"), false);
+  assert.strictEqual(d3.el.classList.contains("is-hovered"), false);
+
+  // Selected on its own, a cohesive 3-segment chain gets 4 deduplicated
+  // measure-point handle dots (and no transform box); mixed with another
+  // shape it gets the group transform box.
+  C._isSingleDimGroupSelection = extract("_isSingleDimGroupSelection");
+  C._dimGroupHandleSpecs = extract("_dimGroupHandleSpecs");
+  C._handlePositions = extract("_handlePositions");
+  C._xfTargets = extract("_xfTargets");
+  C._xfOwnsSingle = () => false;
+  C.activeTool = null;
+  C._onShapeTap(d2);
+  assert.strictEqual(C._isSingleDimGroupSelection(), true, "recognised as a single cohesive chain");
+  assert.deepStrictEqual(C._xfTargets(), [], "no transform frame on a chain alone");
+  const specs = C._dimGroupHandleSpecs(C.selectedShapes);
+  assert.strictEqual(specs.length, 4, "3 segments share 2 inner joints -> 4 unique measure-point dots");
+  assert.deepStrictEqual(specs.map((s) => s.pt.x).sort((a, b) => a - b), [0, 100, 200, 300], "one dot at every measured point");
+  C._addToSelection(solo);
+  assert.strictEqual(C._isSingleDimGroupSelection(), false, "mixed with another shape: group selection");
+  assert.strictEqual(C._xfTargets().length, 4, "mixed selection gets the transform frame");
+}
+
+// ── sticky Shift axis lock from the immutable pickup point ───────────────
+{
+  const lock = extract("_lockAxisFromOrigin");
+  const L = layer({ _lockAxisFromOrigin: lock });
+  const origin = { x: 100, y: 0 };
+  const state = { axis: null };
+
+  // Start moving right with Shift: locks to horizontal ("x").
+  nearPt(L._lockAxisFromOrigin(origin, { x: 140, y: 8 }, state), 140, 0, "locks horizontal");
+  assert.strictEqual(state.axis, "x");
+  // Move way up high or way down low while still to the right: stays horizontal!
+  nearPt(L._lockAxisFromOrigin(origin, { x: 160, y: -300 }, state), 160, 0, "high mouse stays locked horizontal");
+  assert.strictEqual(state.axis, "x");
+  nearPt(L._lockAxisFromOrigin(origin, { x: 150, y: 400 }, state), 150, 0, "low mouse stays locked horizontal");
+  assert.strictEqual(state.axis, "x");
+  // Return near the vertical centerline of the pickup point while above it: switches to vertical ("y").
+  nearPt(L._lockAxisFromOrigin(origin, { x: 108, y: -120 }, state), 100, -120, "near pickup centerline switches to vertical");
+  assert.strictEqual(state.axis, "y");
+  // Move far right while locked vertical: stays vertical!
+  nearPt(L._lockAxisFromOrigin(origin, { x: 350, y: -140 }, state), 100, -140, "far right stays locked vertical");
+  assert.strictEqual(state.axis, "y");
+  // Return near the horizontal centerline while to the right: switches back to horizontal ("x").
+  nearPt(L._lockAxisFromOrigin(origin, { x: 250, y: -6 }, state), 250, 0, "near horizontal centerline switches back to horizontal");
+  assert.strictEqual(state.axis, "x");
+
+  // Drag freely first (mutating standoff_b), then press Shift: still locks
+  // to the original pickup point (100, 0), NOT the drifted intermediate point!
+  const applyDrag = extract("_applyHandleDrag");
+  const h1 = Object.assign(shape("dimension", [0, -60], [100, -60], { standoff: -60, standoff_b: -60 }), { uuid: "s1" });
+  const h2 = Object.assign(shape("dimension", [100, -60], [200, -60], { standoff: -60, standoff_b: -60 }), { uuid: "s2" });
+  const SL = layer({
+    shapes: [h1, h2],
+    _dimHandleShift: { origin: { x: 100, y: 0 }, axis: null },
+    _lockAxisFromOrigin: lock,
+    _constrainAxisPoint: extract("_constrainAxisPoint"),
+    _constrainShaftPoint: extract("_constrainShaftPoint")
+  });
+  const sg = { a: [0, -60], b: [100, -60] };
+  // Free drag down-right without Shift (mutates standoff_b to -140).
+  applyDrag.call(SL, h1, 1, { x: 130, y: 80 }, sg, { x: 100, y: 0 }, false);
+  nearPt(SL._dimMeasured(h1).b, 130, 80, "free drag moves smoothly");
+  // Now hold Shift and move right (further right than down): snaps to original y = 0!
+  applyDrag.call(SL, h1, 1, { x: 170, y: 20 }, sg, { x: 100, y: 0 }, true);
+  nearPt(SL._dimMeasured(h1).b, 170, 0, "Shift locks to original pickup y = 0");
+  // Move way down to y = 300 while still right: stays at original y = 0!
+  applyDrag.call(SL, h1, 1, { x: 165, y: 300 }, sg, { x: 100, y: 0 }, true);
+  nearPt(SL._dimMeasured(h1).b, 165, 0, "stays locked at original pickup y = 0 regardless of mouse height");
+}
+
+// ── measure-point dots magnetize to sibling dots' heights ────────────────
+{
+  const mag = extract("_dimFootHeightMagnet");
+  const d1 = Object.assign(shape("dimension", [0, -60], [100, -60], { standoff: -60, standoff_b: -100 }), { uuid: "m1" });
+  const d2 = Object.assign(shape("dimension", [100, -60], [200, -60], { standoff: -100, standoff_b: -60 }), { uuid: "m2" });
+  const d3 = Object.assign(shape("dimension", [200, -60], [300, -60], { standoff: -60, standoff_b: -140 }), { uuid: "m3" });
+  // Feet: f0=(0,0), f1=(100,40), f2=(200,0), f3=(300,80).
+  const L = layer({
+    shapes: [d1, d2, d3],
+    _dimGroupOf: extract("_dimGroupOf"),
+    _dimFootHeightMagnet: mag
+  });
+
+  // Dragging f3 near f1's height (y=40): snaps to y=40, guide spans f1..f3.
+  let p = L._dimFootHeightMagnet(d3, 1, d3.geometry, { x: 310, y: 46 }, null);
+  nearPt(p, 310, 40, "snaps to sibling dot's height (y=40)");
+  nearPt(L._dimFootGuide.a, 100, 40, "guide starts at aligned sibling f1");
+  nearPt(L._dimFootGuide.b, 310, 40, "guide reaches dragged dot");
+
+  // Dragging f3 near f0/f2's height (y=0): snaps to y=0, guide spans all aligned dots f0..f3.
+  p = L._dimFootHeightMagnet(d3, 1, d3.geometry, { x: 305, y: 7 }, null);
+  nearPt(p, 305, 0, "snaps to f0/f2 height (y=0)");
+  nearPt(L._dimFootGuide.a, 0, 0, "guide spans from f0");
+  nearPt(L._dimFootGuide.b, 305, 0, "to dragged dot");
+
+  // Out of reach: free, no guide.
+  p = L._dimFootHeightMagnet(d3, 1, d3.geometry, { x: 305, y: 25 }, null);
+  nearPt(p, 305, 25, "outside reach stays free");
+  assert.strictEqual(L._dimFootGuide, null, "no guide when not snapped");
+
+  // Vertical Shift lock on horizontal bar still snaps height while keeping x locked;
+  // horizontal Shift lock leaves y untouched.
+  p = L._dimFootHeightMagnet(d3, 1, d3.geometry, { x: 300, y: 45 }, "y");
+  nearPt(p, 300, 40, "vertical Shift lock snaps y to sibling height");
+  p = L._dimFootHeightMagnet(d3, 1, d3.geometry, { x: 320, y: 45 }, "x");
+  nearPt(p, 320, 45, "horizontal Shift lock does not nudge locked y");
+
+  // Vertical multi-measurement: snaps column (x) to sibling dots.
+  const v1 = Object.assign(shape("dimension", [150, 0], [150, 100], { standoff: -140, standoff_b: -120 }), { uuid: "v1" });
+  const v2 = Object.assign(shape("dimension", [150, 100], [150, 200], { standoff: -120, standoff_b: -140 }), { uuid: "v2" });
+  // Feet: (10,0), (30,100), (10,200).
+  const VL = layer({ shapes: [v1, v2], _dimGroupOf: extract("_dimGroupOf"), _dimFootHeightMagnet: mag });
+  VL._dimEndBegin(v1, 1, v1.geometry);
+  p = VL._dimFootHeightMagnet(v1, 1, v1.geometry, { x: 16, y: 110 }, null);
+  nearPt(p, 10, 110, "vertical chain snaps shared dot x to sibling dots' x=10");
+  nearPt(VL._dimFootGuide.a, 10, 0, "vertical guide starts at top aligned dot");
+  nearPt(VL._dimFootGuide.b, 10, 200, "vertical guide reaches bottom aligned dot");
+}
+
 console.log("measure_standoff_test: ok");

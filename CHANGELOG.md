@@ -6,6 +6,78 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.32.0] — 2026-12-08
+
+### Added
+
+- **Cohesive multi-measurement chains.** A row of joined dimensions now
+  hovers, clicks, drags, box-selects, Shift-clicks, right-clicks (including
+  lock/unlock), duplicates, deletes, and restyles as one cohesive piece.
+  Selected on its own, a chain replaces the group transform frame with one
+  draggable measure-point handle at each unique measured foot (mixed
+  selections with other shapes keep the group transform frame).
+- **Live multi-measurement preview.** While picking points and pulling out a
+  `:dimension_chain`, the canvas now renders the real shafts, V-arrowheads,
+  and extension lines with overshoot in the active stroke style (with a soft
+  preview for the tentative hover segment), replacing the clicked-point dots
+  and dotted rubber-band line.
+- **Sticky Shift axis locking on measurement handles and drafts.** Holding
+  Shift while dragging a measure-point handle locks movement horizontally or
+  vertically from the immutable pickup point (staying locked across
+  perpendicular cursor travel until returning near the pickup centerline) and
+  responds immediately on Shift press/release.
+- **Sibling dot height/column magnetization.** Dragging a measure-point
+  handle snaps within 10 screen px to the perpendicular level of any other
+  measured point in the same measurement or row, showing an alignment guide
+  across all lined-up points (including along the free axis while Shift is
+  held).
+- **Same-tool editing for extended legs and chain points.** With
+  `:dimension` or `:dimension_chain` armed, you can directly grab and adjust
+  extended legs and measure-point handles without switching back to the
+  cursor tool.
+- **Row-of-dimensions authoring ergonomics:**
+  - `Backspace` pops the last clicked point (or steps back from pulling to
+    picking) instead of cancelling the whole chain.
+  - `Shift+Tab` steps backward through segment values while typing a newly
+    placed chain.
+  - Pulling a 2-point diagonal chain outside its bounding box projects a
+    horizontal or vertical measurement (pulling inside stays slanted).
+  - Placing a multi-measurement emits a single change event and records a
+    single undo/redo step (`bulk_create`) for the whole row.
+  - Pulling a chain inline with an existing row shows the alignment snap
+    guide; dragging an extension leg shows the placing loupe; dragging a
+    value while its editor is open shows alignment and midpoint guides.
+
+### Changed
+
+- **Vertical "under" measurement labels now face the main measure line.**
+  When a vertical (or near-vertical) measurement has `title_follow: "line"`
+  and `title_place: "below"`, the label flips 180° (to +90° on screen) so its
+  baseline faces inward toward the line — matching `"above"` — and closes its
+  baseline gap toward the line. Horizontal and diagonal `"below"` labels stay
+  unflipped so they never read upside down.
+- **Freshly placed chain styling.** Changing colour, thickness, opacity,
+  dash, font size, label colour/background, or value position while typing
+  into a newly placed multi-measurement applies to every segment in the row
+  and saves as the tool's default.
+
+### Fixed
+
+- Removed zero-length extension-line dots and suppressed arrow inset on
+  zero-standoff ends.
+- Two-click dimension placement now runs point snapping, row-chaining, and
+  Shift axis locking, and Shift-locking from an extension line preserves
+  row-chaining.
+- Hand-made joined rows now move together on end-handle drags, and each
+  placed chain segment clones its own style object.
+- `:dimension_chain` is wired into per-tool style memory (sharing
+  `:dimension`'s style), draft restyling, and cursor badges; clicking away or
+  blurring clears pending chain label queues.
+- Recolouring a selected cohesive chain repaints its measure-point handles
+  immediately; changing value position or thickness while a measurement label
+  is focused keeps its corner handles aligned; changing value position
+  mid-draft updates the active chain preview's style.
+
 ## [0.31.0] — 2026-12-05
 
 ### Added

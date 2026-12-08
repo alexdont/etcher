@@ -28,7 +28,7 @@ function extract(name) {
 }
 const body = (name) => { const a = src.indexOf(`    ${name}: function`); return src.slice(a, src.indexOf("\n    },", a)); };
 
-const DIM_STANDOFF_SNAP_PX = 14, CHAIN_AXIS_DEG = 15;
+const DIM_STANDOFF_SNAP_PX = 14, DIM_EXT_OVERSHOOT_PX = 6, LINE_WEIGHT_PX = 2, CHAIN_AXIS_DEG = 15;
 const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-6, `${msg}: ${a} vs ${b}`);
 const nearPt = (p, x, y, msg) => { near(p[0], x, msg + " (x)"); near(p[1], y, msg + " (y)"); };
 
@@ -262,6 +262,117 @@ global.svgEl = () => ({ classList: { add() {} }, setAttribute() {}, parentNode: 
   assert.strictEqual((down.match(/!this\.draftChain/g) || []).length, 3, "its clicks are its own while it is being made");
   const shaft = extract("_armedShaftTool");
   assert.strictEqual(shaft.call({ annotationMode: true, activeTool: "dimension_chain" }), true, "no fill button for it");
+}
+
+// ── no dots where clicked, cloned styles, and lab ideas ──────────────────
+{
+  const kids = [];
+  const el = {
+    get firstChild() { return kids[0] || null; },
+    removeChild(n) { kids.splice(kids.indexOf(n), 1); },
+    appendChild(n) { kids.push(n); }
+  };
+  global.svgEl = (tag, attrs) => ({
+    tag, attrs: Object.assign({}, attrs), style: {},
+    setAttribute(k, v) { this.attrs[k] = v; },
+    classList: { add() {} }
+  });
+  const R = tool({
+    _renderChain: extract("_renderChain"),
+    _imageToContainer: (p) => ({ x: p.x, y: p.y }),
+    _shaftStrokePx: () => 2,
+    _boardLineScale: () => 1,
+    _vArrowPoints: () => "0,0 1,1 2,0",
+    _dimInkEnds: (s, a, b) => ({ a, b, inset: 0 })
+  });
+  R.draftChain = {
+    phase: "points",
+    points: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 200, y: 20 }],
+    hover: { x: 300, y: 0 },
+    el,
+    style: { width: 2 }
+  };
+  R._renderChain();
+  assert.strictEqual(kids.filter((k) => k.tag === "circle").length, 0, "no dots while picking points");
+  assert.strictEqual(kids.filter((k) => k.attrs["stroke-dasharray"] === "4 4").length, 0, "no dotted rubber-band line while picking points");
+  assert.strictEqual(kids.filter((k) => k.tag === "polyline").length, 6, "live V-arrowheads on all 3 preview segments while picking");
+  assert.ok(kids.filter((k) => k.tag === "line").length >= 4, "3 shafts plus extension line for stepped point while picking");
+
+  R.draftChain.phase = "pull";
+  R.draftChain.row = R._chainRow(R.draftChain, { x: 50, y: -60 });
+  R._renderChain();
+  assert.strictEqual(kids.filter((k) => k.tag === "circle").length, 0, "no dots while pulling out the row");
+  assert.strictEqual(kids.filter((k) => k.tag === "polyline").length, 4, "live V-arrowheads on both committed segments while pulling");
+  assert.strictEqual(kids.filter((k) => k.tag === "line").length, 5, "2 shafts + 3 extension lines while pulling");
+
+  // Cloned style per segment so editing one never mutates its siblings.
+  const S = tool({
+    _finalizeShape(kind, geom, elNode, after, styleOverride) {
+      const shape = { kind, geometry: geom, style: styleOverride, metadata: Object.assign({}, this.draftState.metadata) };
+      this.shapes.push(shape); this.made.push(shape); after(shape);
+    }
+  });
+  S._chainClick({ x: 0, y: 0 });
+  S._chainClick({ x: 100, y: 0 });
+  S._chainClick({ x: 200, y: 0 });
+  S._chainAdvance();
+  S._chainHover({ x: 50, y: -60 });
+  S._chainPlace();
+  assert.strictEqual(S.made.length, 2);
+  assert.notStrictEqual(S.made[0].style, S.made[1].style, "each segment owns its own style object");
+
+  // 2-point diagonal chains pull horizontal/vertical projections when pulled outside bbox.
+  const L2 = tool();
+  const diag = { points: [{ x: 0, y: 0 }, { x: 100, y: 100 }] };
+  const up = L2._chainRow(diag, { x: 50, y: -50 });
+  assert.deepStrictEqual([up.ux, up.uy], [1, 0], "pulled above 2 diagonal points: horizontal projection");
+  const right = L2._chainRow(diag, { x: 180, y: 50 });
+  assert.deepStrictEqual([right.ux, right.uy], [0, 1], "pulled right of 2 diagonal points: vertical projection");
+  const inside = L2._chainRow(diag, { x: 80, y: 20 });
+  near(inside.ux, Math.SQRT1_2, "inside bbox stays slanted");
+
+  // Shift+Tab steps back through placed chain values.
+  const B = tool({ _chainLabelPrev: extract("_chainLabelPrev") });
+  B._chainClick({ x: 0, y: 0 });
+  B._chainClick({ x: 100, y: 0 });
+  B._chainClick({ x: 200, y: 0 });
+  B._chainAdvance();
+  B._chainHover({ x: 50, y: -60 });
+  B._chainPlace();
+  B._chainLabelNext();
+  assert.strictEqual(B._chainIndex, 1);
+  assert.strictEqual(B._chainLabelPrev(), true);
+  assert.strictEqual(B._chainIndex, 0);
+  assert.strictEqual(B.edits[B.edits.length - 1], B.made[0], "stepped back to the first segment");
+
+  // Batch save pushes one bulk_create undo entry and emits once.
+  let batchUndo = 0, batchEmit = 0;
+  const BS = tool({
+    _pushUndoBulkCreate(list) { batchUndo += list.length; },
+    _emitChanged() { batchEmit += 1; }
+  });
+  BS._chainClick({ x: 0, y: 0 });
+  BS._chainClick({ x: 100, y: 0 });
+  BS._chainClick({ x: 200, y: 0 });
+  BS._chainAdvance();
+  BS._chainHover({ x: 50, y: -60 });
+  BS._chainPlace();
+  assert.strictEqual(batchUndo, 2, "one bulk create covering both segments");
+  assert.strictEqual(batchEmit, 1, "one emitChanged for the whole chain");
+
+  // Cohesive chain handle dots repaint when the chain is recoloured.
+  const h1 = { style: { color: "#111111" } }, h2 = { style: { color: "#111111" } };
+  const repaint = extract("_repaintHandles");
+  repaint.call({
+    editingShape: null,
+    editingTitleShape: null,
+    _dimGroupHandlesActive: true,
+    selectedShapes: [{ kind: "dimension", style: { color: "#ef4444" } }],
+    handles: [h1, h2],
+    _handleColor: (s) => s.style.color
+  });
+  assert.strictEqual(h1.style.color, "#ef4444", "cohesive group handle dots take the new colour");
+  assert.strictEqual(h2.style.color, "#ef4444", "every dot in the cohesive group repaints");
 }
 
 console.log("dimension_chain_test: ok");

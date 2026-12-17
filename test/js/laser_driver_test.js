@@ -17,8 +17,39 @@ function loadDriver(globals) {
   const body = src.slice(start, end) + "  return Laser;";
   const window = Object.assign({ Etcher: {}, isSecureContext: true }, globals.window || {});
   const navigator = globals.navigator || {};
-  return new Function("window", "navigator", body)(window, navigator);
+  const clock = globals.clock || { setTimeout, clearTimeout, Date };
+  return new Function("window", "navigator", "setTimeout", "clearTimeout", "Date", body)(
+    window, navigator, clock.setTimeout, clock.clearTimeout, clock.Date);
 }
+
+// A clock the test moves by hand: reconnecting waits between tries.
+function fakeClock() {
+  let now = 1000000, seq = 0;
+  const timers = new Map();
+  const clock = {
+    Date: { now: () => now },
+    setTimeout(fn, ms) { const id = ++seq; timers.set(id, { at: now + ms, fn }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    pending: () => timers.size,
+    // Run every timer due within `ms`, letting promises settle between them.
+    async advance(ms) {
+      const end = now + ms;
+      for (;;) {
+        await flush();
+        let next = null;
+        timers.forEach((t, id) => { if (t.at <= end && (!next || t.at < next.t.at)) next = { id, t }; });
+        if (!next) break;
+        timers.delete(next.id);
+        now = next.t.at;
+        next.t.fn();
+      }
+      now = end;
+      await flush();
+    }
+  };
+  return clock;
+}
+const flush = () => new Promise((r) => setImmediate(r));
 
 const hex = (s) => new Uint8Array(s.split(" ").map((h) => parseInt(h, 16)));
 const L = loadDriver({});
@@ -131,9 +162,15 @@ function fakeBluetooth(layoutIndex) {
   };
   const device = {
     name: null,
+    asleep: false,
+    connects: 0,
     gatt: {
       connected: false,
-      connect() { device.gatt.connected = true; return Promise.resolve(server); },
+      connect() {
+        device.connects++;
+        if (device.asleep) return Promise.reject(Object.assign(new Error("Bluetooth Device is no longer in range."), { name: "NetworkError" }));
+        device.gatt.connected = true; return Promise.resolve(server);
+      },
       disconnect() { device.gatt.connected = false; }
     },
     addEventListener: (n, fn) => { devListeners[n] = fn; },
@@ -145,7 +182,7 @@ function fakeBluetooth(layoutIndex) {
       ? Promise.resolve({ getCharacteristic: (c) => c === layout.characteristic ? Promise.resolve(ch) : Promise.reject(new Error("no char")) })
       : Promise.reject(new Error("no service"))
   };
-  const bluetooth = { requested: null, requestDevice(opts) { bluetooth.requested = opts; return Promise.resolve(device); } };
+  const bluetooth = { requested: null, picks: 0, requestDevice(opts) { bluetooth.requested = opts; bluetooth.picks++; return Promise.resolve(device); } };
   return { bluetooth, ch, device, written };
 }
 
@@ -177,9 +214,116 @@ async function flow(layoutIndex) {
   assert.ok(Math.abs(readings[1].metres - 0.6) < 1e-6);
   assert.ok(D.frames.some((f) => f.dir === "in" && f.hex === "C0 11 00 3A"), "frames kept for debugging");
 
-  fake.device.drop();
+  // The user's own disconnect: off, and nothing tried again.
+  D.disconnect();
   assert.strictEqual(D.state(), "off", "disconnect reflected");
   await assert.rejects(D.measure(), /not connected/);
+}
+
+// The meter sleeps (or walks out of range) and wakes again: reconnected
+// without the picker, autosync turned back on.
+async function reconnects() {
+  const clock = fakeClock();
+  const fake = fakeBluetooth(0);
+  const D = loadDriver({ navigator: { bluetooth: fake.bluetooth }, clock });
+  const states = [];
+  D.subscribe((e) => e.type === "state" && states.push(e.state));
+  await D.connect();
+  fake.device.asleep = true;
+  fake.device.drop();
+  assert.strictEqual(D.state(), "reconnecting", "a drop is tried again, not given up");
+  await clock.advance(20000);
+  assert.ok(fake.device.connects >= 4, "kept trying while asleep (" + fake.device.connects + ")");
+  assert.strictEqual(D.state(), "reconnecting");
+  fake.device.asleep = false;
+  await clock.advance(16000);
+  assert.strictEqual(D.state(), "on", "back on when the meter wakes");
+  assert.strictEqual(fake.bluetooth.picks, 1, "no second picker");
+  assert.deepStrictEqual(fake.written.filter((w) => w === "C0 55 02 01 00 1A").length, 2, "autosync turned on again");
+  assert.deepStrictEqual(states, ["connecting", "on", "reconnecting", "on"]);
+  assert.strictEqual(clock.pending(), 0, "no tries left running");
+
+  // A second drop starts a fresh round.
+  fake.device.drop();
+  assert.strictEqual(D.state(), "reconnecting");
+  await clock.advance(1000);
+  assert.strictEqual(D.state(), "on");
+}
+
+// Away for good: gives up after its window, and the button pairs again.
+async function givesUp() {
+  const clock = fakeClock();
+  const fake = fakeBluetooth(0);
+  const D = loadDriver({ navigator: { bluetooth: fake.bluetooth }, clock });
+  await D.connect();
+  fake.device.asleep = true;
+  fake.device.drop();
+  await clock.advance(9 * 60 * 1000);
+  assert.strictEqual(D.state(), "reconnecting", "still trying at nine minutes");
+  await clock.advance(2 * 60 * 1000);
+  assert.strictEqual(D.state(), "off", "gave up after ten");
+  assert.strictEqual(clock.pending(), 0);
+  const tries = fake.device.connects;
+  await clock.advance(60 * 60 * 1000);
+  assert.strictEqual(fake.device.connects, tries, "nothing tried after giving up");
+}
+
+// Pressing the button while it reconnects opens the picker and stops the tries.
+async function pickWhileReconnecting() {
+  const clock = fakeClock();
+  const fake = fakeBluetooth(0);
+  const D = loadDriver({ navigator: { bluetooth: fake.bluetooth }, clock });
+  await D.connect();
+  fake.device.asleep = true;
+  fake.device.drop();
+  await clock.advance(3000);
+  fake.device.asleep = false;
+  await D.connect();
+  assert.strictEqual(fake.bluetooth.picks, 2, "picker opened");
+  assert.strictEqual(D.state(), "on");
+  assert.strictEqual(clock.pending(), 0, "the automatic tries stopped");
+}
+
+// After a reload: a meter granted before comes back without the picker,
+// where the browser lists granted devices.
+async function restores() {
+  const clock = fakeClock();
+  const fake = fakeBluetooth(0);
+  fake.device.name = "Bosch GLM50-27 CG";
+  fake.bluetooth.getDevices = () => Promise.resolve([{ name: "Some headphones" }, fake.device]);
+  const D = loadDriver({ navigator: { bluetooth: fake.bluetooth }, clock });
+  assert.strictEqual(await D.restore(), true);
+  assert.strictEqual(D.state(), "on");
+  assert.strictEqual(fake.bluetooth.picks, 0, "no picker");
+  assert.deepStrictEqual(fake.written, ["C0 55 02 01 00 1A"]);
+  D.disconnect();
+  assert.strictEqual(await D.restore(), false, "once per page: a meter the user disconnected stays off");
+  assert.strictEqual(D.state(), "off");
+
+  // Asleep at load: tried until it wakes.
+  const clock2 = fakeClock();
+  const fake2 = fakeBluetooth(0);
+  fake2.device.name = "Bosch PLR 50 C";
+  fake2.device.asleep = true;
+  fake2.bluetooth.getDevices = () => Promise.resolve([fake2.device]);
+  const D2 = loadDriver({ navigator: { bluetooth: fake2.bluetooth }, clock: clock2 });
+  assert.strictEqual(await D2.restore(), false);
+  assert.strictEqual(D2.state(), "reconnecting");
+  fake2.device.asleep = false;
+  await clock2.advance(1000);
+  assert.strictEqual(D2.state(), "on");
+
+  // No getDevices (Chrome without the flag), or nothing granted: stays off.
+  const D3 = loadDriver({ navigator: { bluetooth: fakeBluetooth(0).bluetooth }, clock: fakeClock() });
+  assert.strictEqual(await D3.restore(), false);
+  assert.strictEqual(D3.state(), "off");
+  const f4 = fakeBluetooth(0);
+  f4.bluetooth.getDevices = () => Promise.resolve([]);
+  const D4 = loadDriver({ navigator: { bluetooth: f4.bluetooth }, clock: fakeClock() });
+  assert.strictEqual(await D4.restore(), false);
+  assert.strictEqual(D4.state(), "off");
+  // No Web Bluetooth at all.
+  assert.strictEqual(await loadDriver({ navigator: {} }).restore(), false);
 }
 
 async function cancelled() {
@@ -195,5 +339,9 @@ async function cancelled() {
   await flow(0); // newer GLM
   await flow(1); // older PLR / GLM
   await cancelled();
+  await reconnects();
+  await givesUp();
+  await pickWhileReconnecting();
+  await restores();
   console.log("laser_driver_test: ok");
 })().catch((e) => { console.error(e); process.exit(1); });

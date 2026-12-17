@@ -281,8 +281,18 @@
 
     // ---- the one connection a page has ---------------------------------
     // A meter is one physical device, so every layer on the page shares it.
-    var state = "off"; // off | connecting | on
+    // off | connecting | on | reconnecting (the link dropped by itself — the
+    // meter slept, walked out of range — and is being tried again).
+    var state = "off";
     var device = null, characteristic = null, lowBattery = false;
+    // Reconnecting on its own: the device object a pairing gave this page can
+    // be connected again without the picker (only `requestDevice` needs a
+    // tap). Tried with a growing wait while the meter is asleep or away,
+    // until RECONNECT_FOR_MS has passed; then it is "off" and the button
+    // pairs again.
+    var RECONNECT_WAITS_MS = [500, 1000, 2000, 4000, 8000, 15000];
+    var RECONNECT_FOR_MS = 10 * 60 * 1000;
+    var retryTimer = null, retryTry = 0, retryUntil = 0, byUser = false, restored = false;
     var listeners = [];
     var writeChain = Promise.resolve();
     var api;
@@ -329,9 +339,80 @@
       if (msg.type === "measurement" || msg.type === "error") emit(msg);
     }
 
+    function stopRetrying() {
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = null;
+      retryTry = 0;
+    }
     function onDisconnected() {
       characteristic = null;
-      setState("off");
+      if (byUser || !device || state === "connecting") {
+        stopRetrying();
+        setState("off");
+        return;
+      }
+      if (state !== "reconnecting") retryUntil = Date.now() + RECONNECT_FOR_MS;
+      setState("reconnecting");
+      scheduleRetry();
+    }
+    function scheduleRetry() {
+      if (retryTimer) return;
+      if (Date.now() > retryUntil) { stopRetrying(); setState("off"); return; }
+      var wait = RECONNECT_WAITS_MS[Math.min(retryTry, RECONNECT_WAITS_MS.length - 1)];
+      retryTry++;
+      retryTimer = setTimeout(function() {
+        retryTimer = null;
+        if (state !== "reconnecting" || !device) return;
+        attach(device).then(function() {
+          stopRetrying();
+        }, function() {
+          if (state === "reconnecting") scheduleRetry();
+        });
+      }, wait);
+    }
+    // Open the meter's link on a device already granted: connect, find its
+    // characteristic, listen, turn autosync on. Shared by the first pairing,
+    // reconnecting, and restoring after a reload.
+    function attach(d) {
+      if (device && device !== d) device.removeEventListener("gattserverdisconnected", onDisconnected);
+      if (device !== d) d.addEventListener("gattserverdisconnected", onDisconnected);
+      device = d;
+      return d.gatt.connect().then(openCharacteristic).then(function(ch) {
+        characteristic = ch;
+        ch.addEventListener("characteristicvaluechanged", onValue);
+        return ch.startNotifications();
+      }).then(function() {
+        // The device's own button only reports once autosync is on.
+        return write(FRAMES.autosync());
+      }).then(function() {
+        byUser = false;
+        setState("on");
+      }, function(err) {
+        characteristic = null;
+        try { if (d.gatt.connected) d.gatt.disconnect(); } catch (_) {}
+        throw err;
+      });
+    }
+    // After a reload: a meter this site was allowed to use before, connected
+    // again without the picker. Only where the browser remembers the grant
+    // (`navigator.bluetooth.getDevices`, behind a flag in Chrome until it
+    // ships); elsewhere the button pairs as before. Once per page.
+    function restore() {
+      if (restored || !supported() || state !== "off") return Promise.resolve(false);
+      restored = true;
+      var bt = navigator.bluetooth;
+      if (typeof bt.getDevices !== "function") return Promise.resolve(false);
+      return bt.getDevices().then(function(list) {
+        var d = (list || []).filter(function(x) { return /^Bosch (GLM|PLR)/.test((x && x.name) || ""); })[0];
+        if (!d || state !== "off") return false;
+        retryUntil = Date.now() + RECONNECT_FOR_MS;
+        setState("reconnecting");
+        return attach(d).then(function() { return true; }, function() {
+          // Probably asleep: keep trying the way a dropped link does.
+          if (state === "reconnecting") scheduleRetry();
+          return false;
+        });
+      }, function() { return false; });
     }
 
     function openCharacteristic(server) {
@@ -352,6 +433,9 @@
       if (!supported()) return Promise.reject(new Error(unsupportedReason()));
       if (state === "on") return Promise.resolve();
       if (state === "connecting") return Promise.reject(new Error("Already connecting."));
+      // A press while it is still trying on its own: the person wants the
+      // picker (another meter, or this one now).
+      stopRetrying();
       setState("connecting");
       var services = LAYOUTS.map(function(l) { return l.service; });
       var picked;
@@ -366,29 +450,15 @@
         setState("off");
         return Promise.reject(err);
       }
-      return picked.then(function(d) {
-        if (device && device !== d) device.removeEventListener("gattserverdisconnected", onDisconnected);
-        device = d;
-        device.addEventListener("gattserverdisconnected", onDisconnected);
-        return device.gatt.connect();
-      }).then(openCharacteristic).then(function(ch) {
-        characteristic = ch;
-        ch.addEventListener("characteristicvaluechanged", onValue);
-        return ch.startNotifications();
-      }).then(function() {
-        // The device's own button only reports once autosync is on.
-        return write(FRAMES.autosync());
-      }).then(function() {
-        setState("on");
-      }).catch(function(err) {
-        characteristic = null;
-        try { if (device && device.gatt.connected) device.gatt.disconnect(); } catch (_) {}
+      return picked.then(attach).catch(function(err) {
         setState("off");
         throw err;
       });
     }
 
     function disconnect() {
+      byUser = true;
+      stopRetrying();
       try { if (device && device.gatt.connected) device.gatt.disconnect(); } catch (_) {}
       onDisconnected();
     }
@@ -405,6 +475,7 @@
       unsupportedReason: unsupportedReason,
       connect: connect,
       disconnect: disconnect,
+      restore: restore,
       measure: function() { return write(FRAMES.measure()); },
       state: function() { return state; },
       lowBattery: function() { return lowBattery; },
@@ -1277,22 +1348,67 @@
 
     // Back online: reload, and the online path sends the changes. Not in the
     // middle of a drag — the gesture would be lost.
+    //
+    // Unless a reload would cost something. A laser meter's link lives only
+    // as long as the page (a reload means pairing it again in the picker), so
+    // with one linked the page stays and a bar offers the reload instead. A
+    // host page that sends the changes itself cancels `etcher:server-back`
+    // (dispatched on window) and nothing else happens.
+    function serverBack() {
+      var ev;
+      try { ev = new CustomEvent("etcher:server-back", { cancelable: true }); } catch (_) { ev = null; }
+      if (ev && !window.dispatchEvent(ev)) return true;
+      var ls = Laser.state();
+      if (ls === "on" || ls === "reconnecting") { showBackBar(); return true; }
+      window.location.reload();
+      return true;
+    }
+
+    function showBackBar() {
+      if (document.querySelector(".etcher-back-bar")) return;
+      var bar = document.createElement("div");
+      bar.className = "etcher-back-bar";
+      bar.setAttribute("role", "status");
+      bar.style.cssText = "position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:2147483000;" +
+        "display:flex;align-items:center;gap:10px;padding:8px 10px 8px 14px;border-radius:10px;" +
+        "background:#0f172a;color:#f8fafc;font:500 14px/1.3 system-ui,sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.25);max-width:calc(100vw - 24px);";
+      var text = document.createElement("span");
+      text.textContent = "Connection is back. Reload to send your changes — the laser meter will need pairing again.";
+      var go = document.createElement("button");
+      go.type = "button";
+      go.textContent = "Reload now";
+      go.style.cssText = "flex:none;padding:6px 12px;border-radius:7px;border:0;background:#2563eb;color:#fff;font:inherit;cursor:pointer;";
+      go.addEventListener("click", function() { window.location.reload(); });
+      var later = document.createElement("button");
+      later.type = "button";
+      later.setAttribute("aria-label", "Later");
+      later.textContent = "Later";
+      later.style.cssText = "flex:none;padding:6px 10px;border-radius:7px;border:1px solid rgba(255,255,255,.25);background:transparent;color:inherit;font:inherit;cursor:pointer;";
+      later.addEventListener("click", function() { bar.remove(); });
+      bar.appendChild(text); bar.appendChild(go); bar.appendChild(later);
+      document.body.appendChild(bar);
+    }
+
     function watchForServer() {
       var pressed = false;
       document.addEventListener("pointerdown", function() { pressed = true; }, true);
       document.addEventListener("pointerup", function() { pressed = false; }, true);
       document.addEventListener("pointercancel", function() { pressed = false; }, true);
-      var busy = false;
+      var busy = false, done = false, timer = null;
       function probe() {
-        if (busy || pressed) return;
+        if (busy || pressed || done) return;
         busy = true;
         fetch(window.location.href, { method: "HEAD", cache: "no-store", credentials: "same-origin" })
           .then(function(res) {
             busy = false;
-            if (res && res.ok && !pressed) window.location.reload();
+            if (res && res.ok && !pressed && !done) {
+              done = true;
+              clearInterval(timer);
+              serverBack();
+            }
           }, function() { busy = false; });
       }
-      setInterval(probe, PROBE_MS);
+      timer = setInterval(probe, PROBE_MS);
       window.addEventListener("online", function() { setTimeout(probe, 500); });
     }
 
@@ -2065,7 +2181,7 @@
       // connecting, amber on low battery.
       "button[data-laser=\"off\"] svg, button[data-laser=\"unsupported\"] svg { opacity: 0.45; }",
       "button[data-laser=\"on\"] .etcher-bt { stroke: #60a5fa; stroke-width: 1.9; }",
-      "button[data-laser=\"connecting\"] .etcher-bt { stroke: #60a5fa; animation: etcher-measure-blink 0.9s ease-in-out infinite; }",
+      "button[data-laser=\"connecting\"] .etcher-bt, button[data-laser=\"reconnecting\"] .etcher-bt { stroke: #60a5fa; animation: etcher-measure-blink 0.9s ease-in-out infinite; }",
       "button[data-laser=\"on\"][data-laser-battery=\"low\"] .etcher-bt { stroke: #f59e0b; }",
       "@keyframes etcher-measure-blink { 50% { opacity: 0.25; } }",
       // The shape waiting for a reading.
@@ -2076,7 +2192,7 @@
       "}",
       "@media (prefers-reduced-motion: reduce) {",
       "  .etcher-measure-target { animation: none; filter: drop-shadow(0 0 4px rgba(34, 211, 238, 1)); }",
-      "  button[data-laser=\"connecting\"] .etcher-bt { animation: none; }",
+      "  button[data-laser=\"connecting\"] .etcher-bt, button[data-laser=\"reconnecting\"] .etcher-bt { animation: none; }",
       "}",
       ".etcher-loupe {",
       "  position: absolute; z-index: 30; width: 128px; height: 128px; border-radius: 50%;",
@@ -14146,10 +14262,20 @@
       if (!self._measureOffered() || self._laserUnsub) return;
       self._laserUnsub = Laser.subscribe(function(msg) {
         if (msg.type === "state") {
-          if (msg.state === "off" && self._laserWasOn && laserOwner === self) {
+          // Only when it has given up: a drop it is reconnecting from
+          // shows on the button and the strip, not as an alarm.
+          // Said by the layer the meter works for — or, when that one has
+          // gone (the viewer moved to another picture), by one in use.
+          var speaks = laserOwner === self || (!laserOwner && self.annotationMode);
+          if (msg.state === "off" && self._laserWasLinked && speaks) {
             self._showToast("Laser meter disconnected");
           }
+          if (msg.state === "on" && self._laserWasReconnecting && speaks) {
+            self._showToast("Laser meter reconnected");
+          }
           self._laserWasOn = msg.state === "on";
+          self._laserWasReconnecting = msg.state === "reconnecting";
+          self._laserWasLinked = msg.state === "on" || msg.state === "reconnecting";
           self._syncMeasureButtons();
           self._syncMeasureChip();
           return;
@@ -14161,6 +14287,11 @@
         self._onLaserReading(msg);
       });
       self._laserWasOn = Laser.state() === "on";
+      self._laserWasReconnecting = Laser.state() === "reconnecting";
+      self._laserWasLinked = self._laserWasOn || self._laserWasReconnecting;
+      // A meter paired on an earlier visit comes back without the picker,
+      // where the browser allows it.
+      Laser.restore();
     },
 
     _unwireLaser: function() {
@@ -14210,6 +14341,7 @@
       var low = supported && Laser.lowBattery();
       var title = st === "on" ? "Laser measure (press the meter's button to measure)" + (low ? " — low battery" : "")
                 : st === "connecting" ? "Connecting to the laser meter…"
+                : st === "reconnecting" ? "Reconnecting to the laser meter — press its button to wake it (click to pick it again)"
                 : st === "unsupported" ? "Laser measure — not available in this browser"
                 : "Connect a laser meter";
       this.handle.container.querySelectorAll('button[data-tool="measure"]').forEach(function(b) {
@@ -14478,8 +14610,11 @@
         text = "Width " + self._formatMeasure(part.width) + " — now measure the height";
         action = on ? "measure" : "connect";
       } else if (armed && !on) {
-        text = Laser.state() === "connecting" ? "Connecting to the laser meter…" : "Laser meter disconnected";
-        action = Laser.state() === "connecting" ? null : "connect";
+        var ls = Laser.state();
+        text = ls === "connecting" ? "Connecting to the laser meter…"
+          : ls === "reconnecting" ? "Reconnecting to the laser meter — press its button to wake it"
+          : "Laser meter disconnected";
+        action = ls === "connecting" ? null : "connect";
       } else if (armed && self._measureTarget) {
         text = "Point the laser and press the meter's button";
         action = "measure";

@@ -207,6 +207,16 @@ defmodule Etcher.Layer do
   (the `offline` key, else the page path and canvas id), up to 200 readings.
   `measure={%{history: false}}` turns the strip off.
 
+  The meter is paired once per page and shared by every layer on it, so
+  moving between pictures without a page load keeps it. When the link drops
+  by itself (the meter sleeps after a minute or two, or walks out of range),
+  it is tried again without the picker for ten minutes — the button blinks;
+  pressing the meter's own button wakes it — and the tool bar says when it is
+  back. After a page load the picker is needed again, except where the
+  browser remembers the grant (`navigator.bluetooth.getDevices`, behind a
+  flag in Chrome until it ships): there a meter used before reconnects by
+  itself.
+
   Needs Chrome or Edge on an `https://` page; elsewhere the button explains
   that it is unavailable and typed labels work as always. Inside an iframe,
   the frame needs `allow="bluetooth"`. Every reading is also dispatched as a
@@ -615,6 +625,12 @@ defmodule Etcher.Layer do
     `data-offline-root` and, in its disconnected render, where it goes with
     `data-offline-slot`. A page whose disconnected render already holds the
     canvas and this layer needs neither: it is started in place.
+
+    A page started that way reloads once the server answers again, and the
+    online load sends what was changed. With a laser meter linked it does
+    not (the meter would need pairing again): a bar offers the reload. A
+    host that sends the changes itself cancels the `etcher:server-back`
+    event (dispatched on `window`, cancelable) and Etcher does neither.
     """
   )
 

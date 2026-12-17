@@ -366,4 +366,55 @@ const reading = (metres) => ({ type: "measurement", metres, source: "device" });
   assert.deepStrictEqual(l._loadReadings(), []);
   assert.strictEqual(l._heldReadingId, null);
 }
+// --- the meter's state, told by the layer in use ---------------------------
+// A layer started while the meter is reconnecting (the viewer moved to the
+// next picture) still says "reconnected" when it is back, though the layer
+// the meter last worked for is gone. Another layer's meter is not ours to
+// announce. And a layer offering :measure asks for a remembered meter.
+{
+  const subs = [];
+  let restores = 0;
+  Laser.subscribe = (fn) => { subs.push(fn); return () => {}; };
+  Laser.restore = () => { restores++; return Promise.resolve(false); };
+  const wire = lift("_wireLaser");
+  const make = (annotationMode) => {
+    const l = layer({ unit: "m" });
+    l.annotationMode = annotationMode;
+    l._syncMeasureButtons = () => {};
+    l._wireLaser = wire;
+    return l;
+  };
+  const tell = (state) => { laserState = state; subs.slice().forEach((fn) => fn({ type: "state", state })); };
+
+  laserOwner = null;
+  laserState = "reconnecting";
+  const l = make(true);
+  l._wireLaser();
+  assert.strictEqual(restores, 1, "asks for a remembered meter");
+  tell("on");
+  assert.deepStrictEqual(l.toasts, ["Laser meter reconnected"], "the new layer says it");
+
+  tell("reconnecting");
+  tell("off");
+  assert.deepStrictEqual(l.toasts.slice(1), ["Laser meter disconnected"], "and that it gave up");
+
+  // Not in use (view mode): quiet.
+  subs.length = 0;
+  laserState = "reconnecting";
+  const v = make(false);
+  v._wireLaser();
+  tell("on");
+  assert.deepStrictEqual(v.toasts, [], "a layer not in use says nothing");
+
+  // Another layer owns the meter: quiet here.
+  subs.length = 0;
+  laserState = "reconnecting";
+  const other = make(true);
+  other._wireLaser();
+  laserOwner = {};
+  tell("on");
+  assert.deepStrictEqual(other.toasts, [], "another layer's meter");
+  laserOwner = null;
+  laserState = "on";
+}
 console.log("laser_measure_test: ok");

@@ -20,6 +20,28 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   on the device in `localStorage`, per drawing, up to 200. On by default
   with the `:measure` tool; `measure={%{history: false}}` turns it off. The
   tool bar stands on top of the strip while it is shown.
+- **The laser meter reconnects by itself.** A meter that drops (it sleeps
+  after a minute or two, or walks out of range) is tried again without the
+  picker for ten minutes, with a growing wait; the button blinks meanwhile
+  and the tool bar says "Laser meter reconnected" when it is back. Only a
+  disconnect the user asked for, or ten minutes without it, turns it off.
+  The driver's state has a new value, `"reconnecting"`
+  (`Etcher.laser.state()`). Moving to another picture meanwhile is fine:
+  the layer in use says when it is back, and its readings land there.
+- **A meter used before comes back after a page load** without the picker,
+  where the browser remembers the grant (`navigator.bluetooth.getDevices`;
+  behind a flag in Chrome until it ships). `Etcher.laser.restore()`; a layer
+  offering `:measure` calls it when it starts.
+- **`etcher:server-back`** — dispatched on `window`, cancelable, when a page
+  started offline finds the server again. Cancel it to send the changes
+  yourself instead of the reload.
+
+### Changed
+
+- **Back online with a laser meter linked, an offline page no longer reloads
+  by itself** — the reload would drop the meter mid-job. A bar says the
+  connection is back and offers "Reload now". Without a meter it reloads as
+  before.
 
 ### Fixed
 

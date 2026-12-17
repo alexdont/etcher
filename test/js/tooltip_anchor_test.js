@@ -163,6 +163,7 @@ function tooltipFor(shape, opts) {
   _arrowRoute: arrowRoute,
     _freehandFlatten: (g) => g.points || [],
   };
+  Object.assign(self, opts.self || {});
   positionTooltip.call(self, shape);
   return tip.style;
 }
@@ -266,6 +267,28 @@ const diagonal = {
   assert.strictEqual(style.left, "200px");
   assert.strictEqual(style.top, "-8px");
   assert.strictEqual(style.transform, "translate(-50%, -100%)");
+}
+
+{
+  // A selected box that can be turned has its knob standing above the
+  // middle of its top edge: right where the tooltip opens. Under the
+  // tooltip it could not be grabbed, so the tooltip clears it too, as it
+  // clears the label. Another shape's knob is not this one's business.
+  const photo = {
+    kind: "image",
+    geometry: { x: 0, y: 600, w: 400, h: 300 },
+    el: { getBoundingClientRect: () => ({ left: 0, top: 600, width: 400, height: 300 }) },
+  };
+  const knob = {
+    getBoundingClientRect: () => ({ left: 196, right: 204, top: 570, bottom: 578, width: 8, height: 8 }),
+  };
+  const style = tooltipFor(photo, { self: { rotateHandle: knob, _extraHandlesShape: photo } });
+  assert.strictEqual(style.top, "562px", "hung above the knob");
+  assert.strictEqual(style.left, "200px");
+
+  const other = tooltipFor(photo, { self: { rotateHandle: knob, _extraHandlesShape: {} } });
+  assert.strictEqual(other.top, "592px", "another shape's knob is not cleared");
+  assert.strictEqual(tooltipFor(photo).top, "592px", "no knob, the box top as before");
 }
 
 {

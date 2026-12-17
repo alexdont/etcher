@@ -6,6 +6,45 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **A strip of the laser meter's readings** along the bottom of the canvas,
+  the way Bosch's own app keeps them: every reading, the newest on the right
+  beside "Show all", so a
+  value can go onto a line long after it was taken, or onto several lines.
+  Select a line and click a reading, click a reading and then a line (or its
+  label), or drag a reading onto a line. A reading some label uses has a
+  check mark (labels keep the ids of their readings in
+  `metadata.readings`; typing over the label drops them). "Show all" lists
+  every reading with the time it was taken, to use, remove or clear. Kept
+  on the device in `localStorage`, per drawing, up to 200. On by default
+  with the `:measure` tool; `measure={%{history: false}}` turns it off. The
+  tool bar stands on top of the strip while it is shown.
+
+### Fixed
+
+- **Photos keep their full resolution through a lost connection.** In offline
+  mode (`offline` set), a photo's original file is now kept on the device
+  (IndexedDB, a new `files` store) from the moment it is added, and uploaded
+  when an uploader can take it: at once, after a reload, on reconnecting, or
+  on a retry every 30 s. The board shows and saves the small preview until
+  then. Before, the original lived only in the page's memory: a reload in
+  the first moments, a connection dropped mid-upload, or a photo taken with
+  no connection left the board with only the 1600 px preview. A failed upload
+  now keeps the file for later instead of embedding megabytes of data URL in
+  the board. Without offline mode nothing changes.
+- **A page opened offline accepts photos.** It had no uploader, so a photo was
+  embedded whole; it now waits on the device like any other.
+- **A selected shape's turn knob can be grabbed again.** The tooltip (the
+  shape's name and delete button) opened above the box, right on the knob
+  that stands above it, so a rectangle, text box or photo could not be turned
+  with the mouse. The tooltip now sits above the knob.
+- **The device's storage is asked to persist** (`navigator.storage.persist()`)
+  once a photo is kept, so the browser does not clear it under storage
+  pressure.
+- `Etcher.offline.pending()` counts photos still waiting, so the logout
+  question covers them.
+
 ## [0.32.0] — 2026-12-08
 
 ### Added

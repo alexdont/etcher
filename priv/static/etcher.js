@@ -473,12 +473,15 @@
     function db() {
       if (dbPromise) return dbPromise;
       dbPromise = new Promise(function(resolve, reject) {
-        var req = indexedDB.open(DB_NAME, 1);
+        var req = indexedDB.open(DB_NAME, 2);
         req.onupgradeneeded = function() {
           var d = req.result;
           if (!d.objectStoreNames.contains("docs")) d.createObjectStore("docs", { keyPath: "key" });
           if (!d.objectStoreNames.contains("shells")) d.createObjectStore("shells", { keyPath: "key" });
           if (!d.objectStoreNames.contains("paths")) d.createObjectStore("paths", { keyPath: "path" });
+          // Version 2: photos waiting for their upload (see "photos kept on
+          // this device" below).
+          if (!d.objectStoreNames.contains("files")) d.createObjectStore("files", { keyPath: "id" });
         };
         req.onsuccess = function() {
           var d = req.result;
@@ -498,6 +501,27 @@
         return new Promise(function(resolve, reject) {
           var req = d.transaction(store, "readonly").objectStore(store).get(key);
           req.onsuccess = function() { resolve(req.result || null); };
+          req.onerror = function() { reject(req.error); };
+        });
+      });
+    }
+
+    function remove(store, key) {
+      return db().then(function(d) {
+        return new Promise(function(resolve, reject) {
+          var tx = d.transaction(store, "readwrite");
+          tx.objectStore(store).delete(key);
+          tx.oncomplete = function() { resolve(); };
+          tx.onerror = function() { reject(tx.error); };
+        });
+      });
+    }
+
+    function getAll(store) {
+      return db().then(function(d) {
+        return new Promise(function(resolve, reject) {
+          var req = d.transaction(store, "readonly").objectStore(store).getAll();
+          req.onsuccess = function() { resolve(req.result || []); };
           req.onerror = function() { reject(req.error); };
         });
       });
@@ -798,20 +822,30 @@
     // `list` with its offline pictures uploaded where an uploader takes them.
     // One at a time: a dozen photos at once would compete for the connection
     // that just came back.
+    // A picture whose ORIGINAL waits in `files` (taken offline in this
+    // version) has only its preview embedded: the original is what is
+    // uploaded, and its record goes with it.
     function uploadPictures(layer, list, server) {
       var serverHref = {};
       server.forEach(function(s) { if (s.geometry) serverHref[s.uuid] = s.geometry.href; });
       var todo = list.filter(function(s) { return embeddedPicture(s) && serverHref[s.uuid] !== s.geometry.href; });
       if (!todo.length) return Promise.resolve(list);
-      return uploaderFor(layer).then(function(upload) {
+      return Promise.all([uploaderFor(layer), queuedFor(layer._offlineKey)]).then(function(r) {
+        var upload = r[0];
         if (!upload) return list;
+        var originals = {};
+        r[1].forEach(function(rec) { originals[rec.id] = rec; });
         var stored = {};
         return todo.reduce(function(chain, shape) {
           return chain.then(function() {
-            var file = dataUrlToFile(shape.geometry.href, "offline-" + shape.uuid);
+            var rec = originals[shape.uuid];
+            var file = rec ? rec.file : dataUrlToFile(shape.geometry.href, "offline-" + shape.uuid);
             if (!file) return;
             return Promise.resolve(upload(file, { frescoId: layer.frescoId, offline: true })).then(function(url) {
-              if (typeof url === "string" && url && !/^data:/.test(url)) stored[shape.uuid] = url;
+              if (typeof url === "string" && url && !/^data:/.test(url)) {
+                stored[shape.uuid] = url;
+                if (rec) return fileDone(rec.id);
+              }
             }, function() {});
           });
         }, Promise.resolve()).then(function() {
@@ -821,6 +855,152 @@
           });
         });
       });
+    }
+
+    // ---- photos kept on this device ------------------------------------
+    //
+    // A photo goes on the board as its small preview at once (it saves and
+    // syncs like any shape), and the original file waits here, in `files`,
+    // until an uploader has stored it. Then the preview is swapped for the
+    // stored URL. So a photo is never lost to a dropped connection, a reload
+    // or a page opened offline, and never travels inside the board as a
+    // megabytes-long data URL.
+    //
+    //   { id: shape uuid, key: layer's offline key, file: File, thumb: the
+    //     shape's preview href when it was queued, at: time queued }
+    //
+    // The record goes once the original is stored and on the shape, or when
+    // the shape is gone. Not when the shape's picture merely changed: a host
+    // may store the preview itself as it arrives (boards does, to keep
+    // boards light), which leaves the shape pointing at a stored PREVIEW
+    // that the original must still replace. Only a link card, whose picture
+    // the person can re-point, is left alone once it shows something else.
+
+    var RETRY_MS = 30000;            // a failed upload is tried again after this
+
+    function canQueue(layer) {
+      return !!(layer && layer._offlineKey && idbAvailable());
+    }
+
+    // Asked once per page: without it the browser may delete everything
+    // this device keeps (queued photos included) when storage runs low.
+    function keepStorage() {
+      if (keepStorage._asked) return;
+      keepStorage._asked = true;
+      try {
+        if (navigator.storage && typeof navigator.storage.persist === "function") {
+          navigator.storage.persist().catch(function() {});
+        }
+      } catch (_) {}
+    }
+
+    function queueFile(layer, uuid, file, thumb) {
+      if (!canQueue(layer) || !uuid || !file) return Promise.resolve(false);
+      keepStorage();
+      var record = { id: uuid, key: layer._offlineKey, file: file, thumb: thumb || "", at: Date.now() };
+      return put("files", record).then(function() { return true; }, function(err) {
+        try { console.warn("[Etcher offline] could not keep the photo on this device:", err); } catch (_) {}
+        return false;
+      });
+    }
+
+    function fileDone(uuid) {
+      return remove("files", uuid).catch(function() {});
+    }
+
+    function queuedFor(key) {
+      return getAll("files").then(function(all) {
+        return all.filter(function(r) { return r && r.key === key; })
+          .sort(function(a, b) { return (a.at || 0) - (b.at || 0); });
+      }, function() { return []; });
+    }
+
+    function retryLater(layer) {
+      if (layer._photoRetry) return;
+      layer._photoRetry = setTimeout(function() {
+        layer._photoRetry = null;
+        drainFiles(layer);
+      }, RETRY_MS);
+      if (!layer._photoOnline) {
+        layer._photoOnline = function() { setTimeout(function() { drainFiles(layer); }, 1000); };
+        window.addEventListener("online", layer._photoOnline);
+      }
+    }
+
+    // Upload what is waiting for this layer's board, one photo at a time.
+    // One tab at a time too, where the browser can say so (Web Locks): two
+    // tabs of one board would otherwise upload the same photo twice.
+    function drainFiles(layer) {
+      if (!canQueue(layer) || layer._standalone || layer._photosDraining) return Promise.resolve();
+      layer._photosDraining = true;
+      var upload = null;
+      var run = function() {
+        return queuedFor(layer._offlineKey).then(function(list) {
+          var uploaded = 0;
+          var step = function(i) {
+            if (i >= list.length) return uploaded;
+            var rec = list[i];
+            var shape = layer._shapeByUuid(rec.id);
+            if (layer._uploading && layer._uploading[rec.id]) return step(i + 1);
+            var href = shape && shape.geometry && shape.geometry.href;
+            var repointed = shape && shape.metadata && shape.metadata.link &&
+              href !== rec.thumb && !/^data:/.test(href || "");
+            if (!shape || repointed) {
+              return fileDone(rec.id).then(function() { return step(i + 1); });
+            }
+            if (typeof navigator !== "undefined" && navigator.onLine === false) {
+              retryLater(layer);
+              return uploaded;
+            }
+            var file = rec.file instanceof Blob && !(rec.file instanceof File)
+              ? new File([rec.file], "photo-" + rec.id, { type: rec.file.type })
+              : rec.file;
+            return Promise.resolve().then(function() {
+              return upload(file, { frescoId: layer.frescoId, offline: true });
+            }).then(function(url) {
+              if (typeof url !== "string" || !url || /^data:/.test(url)) throw new Error("no URL");
+              var s = layer._shapeByUuid(rec.id);
+              if (s) {
+                s.geometry = Object.assign({}, s.geometry, { href: url });
+                if (s._previewHref) {
+                  try { URL.revokeObjectURL(s._previewHref); } catch (_) {}
+                  s._previewHref = null;
+                }
+                layer._renderShape(s);
+                layer._emitChanged();
+              }
+              uploaded++;
+              return fileDone(rec.id).then(function() { return step(i + 1); });
+            }, function(err) {
+              try { console.warn("[Etcher offline] photo upload failed, kept for later:", err); } catch (_) {}
+              retryLater(layer);
+              return uploaded;
+            });
+          };
+          return step(0);
+        });
+      };
+      // Nothing to do without something waiting, and nothing can be done
+      // without an uploader — the host sets it as its own hooks mount, which
+      // can be just after this layer's, so it is waited for briefly.
+      var locked = queuedFor(layer._offlineKey).then(function(list) {
+        if (!list.length) return 0;
+        return uploaderFor(layer).then(function(up) {
+          upload = up;
+          if (!upload) return 0;
+          return typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function"
+            ? navigator.locks.request("etcher-photos:" + layer._offlineKey, { ifAvailable: true }, function(lock) {
+                return lock ? run() : 0;
+              })
+            : run();
+        });
+      });
+      return Promise.resolve(locked).then(function(n) {
+        layer._photosDraining = false;
+        if (n > 0 && layer._showToast) {
+          layer._showToast(n === 1 ? "Uploaded 1 photo that was waiting on this device." : "Uploaded " + n + " photos that were waiting on this device.", { ms: 3500 });
+        }
+      }, function() { layer._photosDraining = false; });
     }
 
     // ---- the layer side --------------------------------------------------
@@ -877,9 +1057,10 @@
           var html = shellHtml(layer);
           var shell = html ? put("shells", { key: key, html: html, savedAt: Date.now() }) : Promise.resolve();
           return shell.then(function() { return put("paths", { path: pathKey(), key: key }); });
-        }).then(function() { registerWorker(layer); }, function(err) {
+        }).then(function() { registerWorker(layer); drainFiles(layer); }, function(err) {
           try { console.warn("[Etcher offline]", err); } catch (_) {}
           registerWorker(layer);
+          drainFiles(layer);
         });
       });
     }
@@ -940,6 +1121,7 @@
     function reconnected(layer) {
       var st = layer._offlineKey && states[layer._offlineKey];
       if (st && st.doc && st.doc.dirty) layer._emitChanged();
+      drainFiles(layer);
     }
 
     // ---- standalone boot -------------------------------------------------
@@ -1129,11 +1311,15 @@
       });
     }
 
-    // How many kept boards / files hold changes no server has confirmed.
+    // How many kept boards / files hold changes no server has confirmed,
+    // photos still waiting for their upload counted one each.
     function pending() {
-      return exists().then(function(yes) { return yes ? allDocs() : []; }).then(function(docs) {
-        return docs.filter(function(d) { return d && d.dirty; }).length;
-      }, function() { return 0; });
+      return exists().then(function(yes) {
+        if (!yes) return 0;
+        return Promise.all([allDocs(), getAll("files").catch(function() { return []; })]).then(function(r) {
+          return r[0].filter(function(d) { return d && d.dirty; }).length + r[1].length;
+        });
+      }).catch(function() { return 0; });
     }
 
     // Everything: the worker's stored pages and files, the database, and the
@@ -1190,6 +1376,8 @@
 
     return {
       merge: merge, norm: norm, canon: canon, changes: changes, acknowledged: acknowledged,
+      canQueue: canQueue, queueFile: queueFile, fileDone: fileDone, drainFiles: drainFiles, queuedFor: queuedFor,
+      retryFiles: retryLater,
       pending: pending, forget: forget, beforeLogout: beforeLogout,
       attach: attach, emitted: emitted, reconnected: reconnected, boot: boot, modeChanged: modeChanged,
       _shellHtml: shellHtml
@@ -1442,6 +1630,8 @@
       // Squared off only where the auxiliary tier is resting on it, so the
       // two meet as one shape. Alone, the bar keeps its full radius.
       ".etcher-toolbar.is-stacked { border-radius: 4px 4px 10px 10px; }",
+      // The readings strip owns the bottom edge; the bar stands on it.
+      ".etcher-has-readings > .etcher-toolbar { bottom: 68px; }",
       // The bar's grip: drag it to move the bar off whatever it covers.
       // Qualified by the bar so it outranks `.etcher-toolbar button` (a fixed
       // 36px square, which with the negative margins sat the grip 6px high).
@@ -1903,6 +2093,60 @@
       ".etcher-loupe-cross line { stroke: #22d3ee; stroke-width: 1.5; stroke-linecap: round; }",
       ".etcher-loupe-cross .etcher-loupe-cross-halo { stroke: rgba(0, 0, 0, 0.5); stroke-width: 3.5; }",
       "@media (prefers-reduced-motion: reduce) { .etcher-loupe { transition: none; } }",
+      // The readings strip: the meter's readings, newest first, along the
+      // bottom; a check on the ones some label uses.
+      ".etcher-readings {",
+      "  position: absolute; left: 50%; bottom: 12px; z-index: 12; transform: translateX(-50%);",
+      "  display: none; align-items: center; gap: 6px; max-width: calc(100% - 24px);",
+      "  padding: 6px; border-radius: 12px; background: rgba(17, 17, 20, 0.78);",
+      "  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25); pointer-events: auto;",
+      "  font: 500 13px ui-sans-serif, system-ui, -apple-system, sans-serif;",
+      "}",
+      ".etcher-readings.is-open { display: flex; }",
+      ".etcher-readings-row {",
+      "  display: flex; gap: 6px; overflow-x: auto; min-width: 0; scrollbar-width: thin;",
+      "  overscroll-behavior: contain;",
+      "}",
+      ".etcher-reading, .etcher-reading-all {",
+      "  flex: none; display: inline-flex; align-items: center; gap: 4px; height: 36px; padding: 0 12px;",
+      "  border: 2px solid transparent; border-radius: 8px; background: #fff; color: #18181b;",
+      "  font: inherit; white-space: nowrap; cursor: pointer; touch-action: none; user-select: none;",
+      "}",
+      ".etcher-reading:hover { background: #f4f4f5; }",
+      ".etcher-reading.is-picked { border-color: #3b82f6; background: #eff6ff; }",
+      ".etcher-reading.is-used .etcher-reading-value { opacity: 0.75; }",
+      ".etcher-reading-check { color: #16a34a; font-weight: 700; }",
+      ".etcher-reading-all { background: rgba(255, 255, 255, 0.16); color: #fff; touch-action: auto; }",
+      ".etcher-reading-all:hover { background: rgba(255, 255, 255, 0.26); }",
+      ".etcher-reading-ghost {",
+      "  position: fixed; z-index: 2147483000; pointer-events: none; transform: translate(-50%, -120%);",
+      "  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3); border-color: #3b82f6;",
+      "  font: 500 13px ui-sans-serif, system-ui, -apple-system, sans-serif;",
+      "}",
+      ".etcher-overlay svg .etcher-reading-drop { filter: drop-shadow(0 0 4px #3b82f6) drop-shadow(0 0 2px #3b82f6); }",
+      ".etcher-readings-list {",
+      "  position: absolute; right: 12px; bottom: 64px; z-index: 14; width: 260px; max-height: min(420px, calc(100% - 96px));",
+      "  display: flex; flex-direction: column; border-radius: 12px; overflow: hidden;",
+      "  background: rgba(17, 17, 20, 0.92); color: #f5f5f7; pointer-events: auto;",
+      "  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35); font: 500 13px ui-sans-serif, system-ui, -apple-system, sans-serif;",
+      "}",
+      ".etcher-readings-list-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-bottom: 1px solid rgba(255,255,255,0.1); }",
+      ".etcher-readings-list-head button { border: 0; background: none; color: #fca5a5; font: inherit; cursor: pointer; }",
+      ".etcher-readings-list-rows { overflow-y: auto; padding: 4px; }",
+      ".etcher-readings-list-row { display: flex; align-items: center; gap: 4px; }",
+      ".etcher-readings-list-use {",
+      "  flex: 1; display: flex; align-items: center; gap: 8px; padding: 8px; border: 0; border-radius: 8px;",
+      "  background: none; color: inherit; font: inherit; text-align: left; cursor: pointer;",
+      "}",
+      ".etcher-readings-list-use:hover, .etcher-readings-list-use.is-picked { background: rgba(255, 255, 255, 0.12); }",
+      ".etcher-readings-list-use .etcher-reading-value { flex: 1; }",
+      ".etcher-readings-list-time { color: rgba(245, 245, 247, 0.55); font-size: 12px; }",
+      ".etcher-readings-list-use .etcher-reading-check { width: 1em; color: #4ade80; }",
+      ".etcher-readings-list-del {",
+      "  width: 30px; height: 30px; border: 0; border-radius: 8px; background: none;",
+      "  color: rgba(245, 245, 247, 0.6); font-size: 18px; cursor: pointer;",
+      "}",
+      ".etcher-readings-list-del:hover { background: rgba(255, 255, 255, 0.12); color: #fff; }",
       ".etcher-measure-chip {",
       "  position: absolute; top: 16px; left: 50%; z-index: 13; transform: translateX(-50%);",
       "  display: none; align-items: center; gap: 10px; max-width: calc(100% - 32px);",
@@ -3243,6 +3487,9 @@
     ".etcher-customise-backdrop, .etcher-customise, " +
     ".etcher-link-menu, .etcher-link-popup, " +
     ".etcher-link-editor, " +
+    // The readings strip: clicking a reading puts it on the selected line,
+    // so the click must not first unselect that line.
+    ".etcher-readings, .etcher-readings-list, " +
     ".etcher-popup, .etcher-tooltip, " +
     // The viewer's own controls float over the canvas too: Fresco's nav
     // (its ⋯ popover is a `.fresco-nav` as well) and its zoom control.
@@ -3370,6 +3617,8 @@
     in: { factor: 39.37007874015748, precision: 2 },
     ft: { factor: 3.280839895013123, precision: 2 }
   };
+  // How many readings the strip keeps (newest first).
+  var READINGS_KEPT = 200;
   var MEASURE_UNIT_NAMES = { mm: "millimetres", cm: "centimetres", m: "metres", in: "inches", ft: "feet" };
   // Kinds a reading never labels: pictures, media, cards and ink.
   var MEASURE_SKIP_KINDS = ["image", "audio", "video", "file", "marker", "highlighter"];
@@ -13848,7 +14097,8 @@
       return {
         unit: unit,
         precision: isFinite(p) && p >= 0 && p <= 6 ? p : MEASURE_UNITS[unit].precision,
-        suffix: cfg.suffix !== false
+        suffix: cfg.suffix !== false,
+        history: cfg.history !== false
       };
     },
 
@@ -13998,8 +14248,10 @@
       // A reading taken before there was anywhere to put it lands now.
       if (this._heldReading != null) {
         var held = this._heldReading;
+        var heldId = this._heldReadingId;
         this._heldReading = null;
-        this._applyMeasureTo(shape, held);
+        this._heldReadingId = null;
+        this._applyMeasureTo(shape, held, heldId);
       }
       this._syncMeasureChip();
     },
@@ -14064,12 +14316,14 @@
 
     // The label a reading gives each kind of shape. A rectangle takes two
     // readings — width, then height — and stays the target in between.
-    _applyMeasureTo: function(shape, metres) {
+    _applyMeasureTo: function(shape, metres, readingId) {
       var label, measured;
+      var ids = readingId ? [readingId] : [];
       if (shape.kind === "rectangle") {
         var part = this._measurePartial;
         if (!part || part.uuid !== shape.uuid) {
           this._measurePartial = { uuid: shape.uuid, width: metres };
+          if (ids.length) this._measurePartial.ids = ids;
           if (this._measureTarget !== shape) {
             var prev = this._measureTarget;
             this._measureTarget = shape;
@@ -14081,12 +14335,19 @@
         }
         measured = [part.width, metres];
         label = this._measureLabel(shape.kind, measured);
+        ids = (part.ids || []).concat(ids);
         this._measurePartial = null;
       } else {
         measured = metres;
         label = this._measureLabel(shape.kind, measured);
       }
-      var ok = this._setShapeLabel(shape, label, { measured_m: measured });
+      // `readings`: which entries of the readings strip this label came
+      // from, so each can show it is in use. Not kept for a reading that
+      // never went into the strip.
+      var ok = this._setShapeLabel(shape, label, {
+        measured_m: measured,
+        readings: ids.length ? ids : undefined
+      });
       if (this._measureTarget === shape) this._clearMeasureTarget();
       else this._syncMeasureChip();
       return ok ? "placed" : "refused";
@@ -14100,6 +14361,7 @@
       if (msg.type !== "measurement") return;
       var metres = msg.metres;
       var placed = null;
+      var rid = this._addReading(metres);
 
       // 1. A label being typed: the reading is what gets typed.
       var ed = this._textEditor;
@@ -14107,16 +14369,19 @@
         placed = ed.shape;
         if (ed.shape.kind === "rectangle" && !(this._measurePartial && this._measurePartial.uuid === ed.shape.uuid)) {
           this._measurePartial = { uuid: ed.shape.uuid, width: metres };
+          if (rid) this._measurePartial.ids = [rid];
           ed.input.value = this._formatMeasure(metres, true) + " × ";
           if (ed.input.dispatchEvent) ed.input.dispatchEvent(new Event("input", { bubbles: true }));
           this._syncMeasureChip();
         } else {
           var text, measured;
           measured = ed.shape.kind === "rectangle" ? [this._measurePartial.width, metres] : metres;
+          var edIds = (ed.shape.kind === "rectangle" ? this._measurePartial.ids || [] : []).concat(rid ? [rid] : []);
           if (ed.shape.kind === "rectangle") this._measurePartial = null;
           text = this._measureLabel(ed.shape.kind, measured);
           ed.input.value = text;
           ed.measured = measured;
+          ed.readings = edIds.length ? edIds : null;
           this._commitTextEdit();
           if (this._measureTarget === placed) this._clearMeasureTarget();
         }
@@ -14131,9 +14396,10 @@
           if (this._measureTargetable(sel)) target = sel;
         }
         if (target) {
-          if (this._applyMeasureTo(target, metres) !== "refused") placed = target;
+          if (this._applyMeasureTo(target, metres, rid) !== "refused") placed = target;
         } else {
           this._heldReading = metres;
+          this._heldReadingId = rid;
           this._syncMeasureChip();
         }
       }
@@ -14176,7 +14442,7 @@
       }
       if (extra) Object.keys(extra).forEach(function(k) { patch[k] = extra[k]; });
       var next = Object.assign({}, meta, patch);
-      if (!extra || !("measured_m" in extra)) delete next.measured_m;
+      if (!extra || !("measured_m" in extra)) { delete next.measured_m; delete next.readings; }
       Object.keys(next).forEach(function(k) { if (next[k] === undefined) delete next[k]; });
       if (JSON.stringify(next) === JSON.stringify(meta)) return true;
       shape.metadata = next;
@@ -14198,6 +14464,7 @@
     _syncMeasureChip: function() {
       var self = this;
       if (!self._measureOffered() || !self.handle || !self.handle.container) return;
+      self._syncReadingsStrip();
       var armed = self.activeTool === "measure";
       var held = self._heldReading;
       var part = self._measurePartial;
@@ -14205,6 +14472,7 @@
       var text = null, action = null;
       if (held != null) {
         text = self._formatMeasure(held) + " — click a shape to put it there";
+        if (self._heldReadingPicked) text = self._formatMeasure(held) + " — click a line or shape to put it there";
         action = "discard";
       } else if (part && armed) {
         text = "Width " + self._formatMeasure(part.width) + " — now measure the height";
@@ -14243,7 +14511,7 @@
           var act = btn.getAttribute("data-action");
           if (act === "measure") self._triggerMeasure();
           else if (act === "connect") self._connectLaser();
-          else if (act === "discard") { self._heldReading = null; self._syncMeasureChip(); }
+          else if (act === "discard") { self._heldReading = null; self._heldReadingId = null; self._syncMeasureChip(); }
         });
         chip.appendChild(btn);
         // m | cm | mm — which unit the next reading is written in.
@@ -14294,6 +14562,415 @@
         b.setAttribute("aria-label", b.title);
       }
       chip.classList.add("is-open");
+    },
+
+    // ---- Readings strip ----------------------------------------------------
+    //
+    // Every reading the meter sends is kept in a strip along the bottom of
+    // the canvas, newest on the right beside "Show all" — the way Bosch's own app keeps them — so a
+    // value can be put on a line long after it was taken, or on a second
+    // line too. A reading goes onto a line three ways:
+    //
+    //   * select the line (or have it pulsing), then click the reading;
+    //   * click the reading, then click the line;
+    //   * drag the reading onto the line.
+    //
+    // A reading that is on some label shows a check mark: the label keeps
+    // the ids of the readings it came from (`metadata.readings`), so the
+    // mark is worked out from the drawing and goes when the label is typed
+    // over or the shape removed. The list itself is the device's (the meter
+    // is paired to it), kept in localStorage per drawing; `measure:
+    // %{history: false}` turns the strip off.
+    // -------------------------------------------------------------------------
+
+    _readingsOn: function() {
+      return this._measureOffered() && (this._measureFormat || {}).history !== false;
+    },
+
+    _readingsKey: function() {
+      var where = this._offlineKey ||
+        ((typeof location !== "undefined" ? location.pathname : "") + "#" + (this.frescoId || ""));
+      return "etcher:readings:" + where;
+    },
+
+    _loadReadings: function() {
+      if (this._readings) return this._readings;
+      var list = [];
+      try {
+        var raw = window.localStorage && window.localStorage.getItem(this._readingsKey());
+        var parsed = raw ? JSON.parse(raw) : [];
+        if (Array.isArray(parsed)) {
+          list = parsed.filter(function(r) {
+            return r && typeof r.id === "string" && typeof r.m === "number" && isFinite(r.m);
+          });
+        }
+      } catch (_) { list = []; }
+      this._readings = list;
+      return list;
+    },
+
+    _saveReadings: function() {
+      try {
+        if (window.localStorage) {
+          window.localStorage.setItem(this._readingsKey(), JSON.stringify(this._readings || []));
+        }
+      } catch (_) {
+        // Full or refused (a private window): the strip still works for
+        // this visit.
+      }
+    },
+
+    // A new reading at the front of the list; its id, or null when the
+    // strip is off.
+    _addReading: function(metres) {
+      if (!this._readingsOn() || typeof metres !== "number" || !isFinite(metres)) return null;
+      var list = this._loadReadings();
+      var id = "r" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+      list.unshift({ id: id, m: metres, at: Date.now() });
+      if (list.length > READINGS_KEPT) list.length = READINGS_KEPT;
+      this._saveReadings();
+      this._syncReadingsStrip();
+      return id;
+    },
+
+    _removeReading: function(id) {
+      var list = this._loadReadings();
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].id === id) { list.splice(i, 1); break; }
+      }
+      if (this._heldReadingId === id) {
+        this._heldReading = null;
+        this._heldReadingId = null;
+        this._heldReadingPicked = false;
+      }
+      this._saveReadings();
+      this._syncMeasureChip();
+    },
+
+    _clearReadings: function() {
+      this._readings = [];
+      if (this._heldReadingPicked) {
+        this._heldReading = null;
+        this._heldReadingId = null;
+        this._heldReadingPicked = false;
+      }
+      this._saveReadings();
+      this._syncMeasureChip();
+    },
+
+    // The ids some label on the drawing came from.
+    _usedReadingIds: function() {
+      var used = {};
+      (this.shapes || []).forEach(function(shape) {
+        var ids = shape && shape.metadata && shape.metadata.readings;
+        if (Array.isArray(ids)) ids.forEach(function(id) { used[id] = true; });
+      });
+      return used;
+    },
+
+    // The shape a clicked reading goes to straight away: the one pulsing,
+    // else the one selected. Null when it must wait for a click.
+    _readingTargetNow: function() {
+      var t = this._measureTarget;
+      if (t && this.shapes.indexOf(t) !== -1 && this._measureTargetable(t)) return t;
+      var sel = this.editingShape ||
+        (this.selectedShapes && this.selectedShapes.length === 1 ? this.selectedShapes[0] : null);
+      return this._measureTargetable(sel) ? sel : null;
+    },
+
+    // A reading clicked in the strip or the list.
+    _useReading: function(id) {
+      var r = null;
+      this._loadReadings().forEach(function(x) { if (x.id === id) r = x; });
+      if (!r) return;
+      laserOwner = this;
+      var target = this._readingTargetNow();
+      if (target) {
+        this._heldReadingPicked = false;
+        this._applyMeasureTo(target, r.m, r.id);
+        this._syncMeasureChip();
+        return;
+      }
+      // Clicking the picked one again puts it back.
+      if (this._heldReadingPicked && this._heldReadingId === r.id) {
+        this._heldReading = null;
+        this._heldReadingId = null;
+        this._heldReadingPicked = false;
+      } else {
+        this._heldReading = r.m;
+        this._heldReadingId = r.id;
+        this._heldReadingPicked = true;
+      }
+      this._syncMeasureChip();
+    },
+
+    // A shape just selected takes the reading waiting for one.
+    _dropHeldReadingOn: function(shape) {
+      if (this._heldReading == null || !this._measureTargetable(shape)) return;
+      if (!this._measureOffered()) return;
+      var m = this._heldReading, id = this._heldReadingId;
+      this._heldReading = null;
+      this._heldReadingId = null;
+      this._heldReadingPicked = false;
+      this._applyMeasureTo(shape, m, id);
+      this._syncMeasureChip();
+    },
+
+    _readingTime: function(at) {
+      var d = new Date(at);
+      if (!isFinite(d.getTime())) return "";
+      var pad = function(n) { return (n < 10 ? "0" : "") + n; };
+      var today = new Date();
+      var time = pad(d.getHours()) + ":" + pad(d.getMinutes());
+      if (d.toDateString() === today.toDateString()) return time;
+      return d.getDate() + "." + (d.getMonth() + 1) + ". " + time;
+    },
+
+    _syncReadingsStrip: function() {
+      var self = this;
+      if (!self.handle || !self.handle.container) return;
+      var list = self._readingsOn() ? self._loadReadings() : [];
+      var show = self._readingsOn() && self.annotationMode && list.length > 0;
+      var strip = self._readingsStrip;
+      self.handle.container.classList.toggle("etcher-has-readings", !!show);
+      if (!show) {
+        if (strip) strip.classList.remove("is-open");
+        self._closeReadingsList();
+        if (self._readingsWasShown) { self._readingsWasShown = false; self._positionActionBar(); }
+        return;
+      }
+      if (!strip) {
+        strip = document.createElement("div");
+        strip.className = "etcher-readings";
+        strip.setAttribute("data-fresco-no-capture", "");
+        strip.setAttribute("role", "toolbar");
+        strip.setAttribute("aria-label", "Readings");
+        var row = document.createElement("div");
+        row.className = "etcher-readings-row";
+        strip.appendChild(row);
+        var all = document.createElement("button");
+        all.type = "button";
+        all.className = "etcher-reading-all";
+        all.textContent = "Show all";
+        all.addEventListener("click", function(e) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (self._readingsList) self._closeReadingsList();
+          else self._openReadingsList();
+        });
+        strip.appendChild(all);
+        self.handle.container.appendChild(strip);
+        self._readingsStrip = strip;
+        self._readingsRow = row;
+      }
+      var used = self._usedReadingIds();
+      var row2 = self._readingsRow;
+      var keep = row2.scrollLeft;
+      row2.textContent = "";
+      // Oldest on the left, newest on the right, beside "Show all" (the
+      // list is kept newest first).
+      for (var i = list.length - 1; i >= 0; i--) row2.appendChild(self._readingChip(list[i], used));
+      // A new reading scrolls into view; otherwise the row stays where the
+      // user left it.
+      var newest = list[0] && list[0].id;
+      row2.scrollLeft = newest !== self._readingsNewest ? row2.scrollWidth : keep;
+      self._readingsNewest = newest;
+      strip.classList.add("is-open");
+      if (!self._readingsWasShown) { self._readingsWasShown = true; self._positionActionBar(); }
+      if (self._readingsList) self._fillReadingsList();
+    },
+
+    _readingChip: function(r, used) {
+      var self = this;
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "etcher-reading";
+      b.setAttribute("data-reading", r.id);
+      var picked = self._heldReadingPicked && self._heldReadingId === r.id;
+      if (picked) b.classList.add("is-picked");
+      if (used[r.id]) b.classList.add("is-used");
+      var v = document.createElement("span");
+      v.className = "etcher-reading-value";
+      v.textContent = self._formatMeasure(r.m);
+      b.appendChild(v);
+      if (used[r.id]) {
+        var mark = document.createElement("span");
+        mark.className = "etcher-reading-check";
+        mark.setAttribute("aria-hidden", "true");
+        mark.textContent = "✓";
+        b.appendChild(mark);
+      }
+      b.title = (used[r.id] ? "In use — click to put it on another line too" : "Click, then click a line — or drag it onto one") +
+        " (" + self._readingTime(r.at) + ")";
+      b.setAttribute("aria-label", self._formatMeasure(r.m) + (used[r.id] ? ", in use" : ""));
+      b.setAttribute("aria-pressed", picked ? "true" : "false");
+      b.addEventListener("pointerdown", function(e) { self._readingPointerDown(e, r, b); });
+      b.addEventListener("click", function(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (self._readingDragged) { self._readingDragged = false; return; }
+        self._useReading(r.id);
+      });
+      return b;
+    },
+
+    // Dragging a reading onto a shape: a copy of the chip follows the
+    // pointer, the shape under it lights up, and letting go there puts the
+    // reading on it.
+    _readingPointerDown: function(e, r, chip) {
+      var self = this;
+      if (e.button != null && e.button !== 0) return;
+      var x0 = e.clientX, y0 = e.clientY;
+      var ghost = null, over = null;
+      self._readingDragged = false;
+      function light(shape) {
+        if (over === shape) return;
+        if (over && over.el) over.el.classList.remove("etcher-reading-drop");
+        over = shape;
+        if (over && over.el) over.el.classList.add("etcher-reading-drop");
+      }
+      function move(ev) {
+        var dx = ev.clientX - x0, dy = ev.clientY - y0;
+        if (!ghost) {
+          if (dx * dx + dy * dy < 36) return;
+          self._readingDragged = true;
+          ghost = chip.cloneNode(true);
+          ghost.classList.add("etcher-reading-ghost");
+          ghost.removeAttribute("data-reading");
+          document.body.appendChild(ghost);
+        }
+        ghost.style.left = ev.clientX + "px";
+        ghost.style.top = ev.clientY + "px";
+        var hit = null;
+        var c = self.handle.container.getBoundingClientRect();
+        if (ev.clientX >= c.left && ev.clientX <= c.right && ev.clientY >= c.top && ev.clientY <= c.bottom) {
+          var pt = self.handle.screenToImage({ x: ev.clientX, y: ev.clientY });
+          hit = pt ? self._shapeAt(pt) : null;
+        }
+        light(self._measureTargetable(hit) ? hit : null);
+        if (ev.cancelable) ev.preventDefault();
+      }
+      function up() {
+        window.removeEventListener("pointermove", move, true);
+        window.removeEventListener("pointerup", up, true);
+        window.removeEventListener("pointercancel", up, true);
+        if (ghost && ghost.parentNode) ghost.parentNode.removeChild(ghost);
+        var target = over;
+        light(null);
+        if (ghost && target) {
+          laserOwner = self;
+          self._heldReadingPicked = false;
+          if (self._heldReadingId === r.id) { self._heldReading = null; self._heldReadingId = null; }
+          self._applyMeasureTo(target, r.m, r.id);
+          self._syncMeasureChip();
+        }
+      }
+      window.addEventListener("pointermove", move, true);
+      window.addEventListener("pointerup", up, true);
+      window.addEventListener("pointercancel", up, true);
+    },
+
+    // "Show all": every reading with when it was taken, to use or delete.
+    _openReadingsList: function() {
+      var self = this;
+      if (self._readingsList) return;
+      var panel = document.createElement("div");
+      panel.className = "etcher-readings-list";
+      panel.setAttribute("data-fresco-no-capture", "");
+      panel.setAttribute("role", "dialog");
+      panel.setAttribute("aria-label", "All readings");
+      self.handle.container.appendChild(panel);
+      self._readingsList = panel;
+      self._fillReadingsList();
+      self._readingsListAway = function(e) {
+        if (panel.contains(e.target)) return;
+        if (self._readingsStrip && self._readingsStrip.contains(e.target)) return;
+        self._closeReadingsList();
+      };
+      self._readingsListKey = function(e) { if (e.key === "Escape") self._closeReadingsList(); };
+      document.addEventListener("pointerdown", self._readingsListAway, true);
+      document.addEventListener("keydown", self._readingsListKey, true);
+    },
+
+    _closeReadingsList: function() {
+      if (!this._readingsList) return;
+      if (this._readingsList.parentNode) this._readingsList.parentNode.removeChild(this._readingsList);
+      this._readingsList = null;
+      document.removeEventListener("pointerdown", this._readingsListAway, true);
+      document.removeEventListener("keydown", this._readingsListKey, true);
+    },
+
+    _fillReadingsList: function() {
+      var self = this;
+      var panel = self._readingsList;
+      if (!panel) return;
+      var list = self._loadReadings();
+      var used = self._usedReadingIds();
+      panel.textContent = "";
+      var head = document.createElement("div");
+      head.className = "etcher-readings-list-head";
+      var title = document.createElement("span");
+      title.textContent = list.length === 1 ? "1 reading" : list.length + " readings";
+      head.appendChild(title);
+      var clear = document.createElement("button");
+      clear.type = "button";
+      clear.textContent = "Clear all";
+      clear.addEventListener("click", function(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!window.confirm || window.confirm("Remove every reading from the list? Labels on the drawing stay.")) {
+          self._clearReadings();
+          self._closeReadingsList();
+        }
+      });
+      head.appendChild(clear);
+      panel.appendChild(head);
+      var ul = document.createElement("div");
+      ul.className = "etcher-readings-list-rows";
+      list.forEach(function(r) {
+        var line = document.createElement("div");
+        line.className = "etcher-readings-list-row";
+        line.setAttribute("data-reading", r.id);
+        var use = document.createElement("button");
+        use.type = "button";
+        use.className = "etcher-readings-list-use";
+        if (self._heldReadingPicked && self._heldReadingId === r.id) use.classList.add("is-picked");
+        var v = document.createElement("span");
+        v.className = "etcher-reading-value";
+        v.textContent = self._formatMeasure(r.m);
+        use.appendChild(v);
+        var when = document.createElement("span");
+        when.className = "etcher-readings-list-time";
+        when.textContent = self._readingTime(r.at);
+        use.appendChild(when);
+        var mark = document.createElement("span");
+        mark.className = "etcher-reading-check";
+        mark.textContent = used[r.id] ? "✓" : "";
+        use.appendChild(mark);
+        use.title = "Put on the selected line, or pick it and click a line";
+        use.addEventListener("click", function(e) {
+          e.preventDefault();
+          e.stopPropagation();
+          self._useReading(r.id);
+          self._closeReadingsList();
+        });
+        line.appendChild(use);
+        var del = document.createElement("button");
+        del.type = "button";
+        del.className = "etcher-readings-list-del";
+        del.textContent = "×";
+        del.title = "Remove from the list";
+        del.setAttribute("aria-label", "Remove " + self._formatMeasure(r.m) + " from the list");
+        del.addEventListener("click", function(e) {
+          e.preventDefault();
+          e.stopPropagation();
+          self._removeReading(r.id);
+          if (!self._loadReadings().length) self._closeReadingsList();
+        });
+        line.appendChild(del);
+        ul.appendChild(line);
+      });
+      panel.appendChild(ul);
     },
 
     _invokeMomentaryTool: function(toolKey) {
@@ -14349,7 +15026,11 @@
       if (!file || (file.type && file.type.indexOf("image/") !== 0)) return;
 
       var upload = this._imageUploader();
-      if (!upload) return this._embedImageFile(file, imagePt, opts);
+      // Offline mode keeps the original on this device until it is stored
+      // (`Offline.queueFile`), so it needs no uploader right now: a page
+      // opened with no connection has none.
+      var keep = Offline.canQueue(this);
+      if (!upload && !keep) return this._embedImageFile(file, imagePt, opts);
 
       // Place the image *now* and upload behind it, so a paste is instant
       // however long the transfer takes. The shape is real from the first
@@ -14389,7 +15070,35 @@
           return;
         }
         self._activatePasted(uuid);
-        self._startTrackedUpload(uuid, file, objectUrl, upload);
+        if (!keep) return self._startTrackedUpload(uuid, file, objectUrl, upload);
+        // Kept first, so a reload or a lost connection from here on loses
+        // nothing; then uploaded at once when that can be done.
+        self._uploading = self._uploading || {};
+        self._uploading[uuid] = true;
+        Offline.queueFile(self, uuid, file, thumbnail || "").then(function(kept) {
+          if (upload) return self._startTrackedUpload(uuid, file, objectUrl, upload, { kept: kept });
+          delete self._uploading[uuid];
+          if (kept) {
+            // No uploader (a page opened offline): the preview stands in
+            // until the board is next opened online; the full picture is
+            // drawn here meanwhile.
+            self._showToast("Photo kept on this device. It uploads when you are back online.", { ms: 3500 });
+            return;
+          }
+          // Could not keep it (storage full or refused): embedded, as
+          // without offline mode, rather than lost.
+          var reader = new FileReader();
+          reader.onload = function() {
+            var s = self._shapeByUuid(uuid);
+            if (!s || typeof reader.result !== "string") return;
+            s.geometry = Object.assign({}, s.geometry, { href: reader.result });
+            s._previewHref = null;
+            try { URL.revokeObjectURL(objectUrl); } catch (_) {}
+            self._renderShape(s);
+            self._emitChanged();
+          };
+          reader.readAsDataURL(file);
+        });
       });
     },
 
@@ -14492,13 +15201,21 @@
     // preview for the stored URL. Failure embeds the bytes instead, so the
     // paste survives at the cost of payload size — the alternative is an
     // image the user can see that quietly never persists.
-    _startTrackedUpload: function(uuid, file, previewUrl, upload) {
+    // `opts.kept`: the file is also kept on this device (offline mode), so a
+    // failed upload leaves it there for `Offline.drainFiles` to try again,
+    // instead of embedding it.
+    _startTrackedUpload: function(uuid, file, previewUrl, upload, opts) {
       var self = this;
+      var kept = !!(opts && opts.kept);
       var shape = self._shapeByUuid(uuid);
-      if (!shape) return;
+      if (!shape) {
+        if (self._uploading) delete self._uploading[uuid];
+        return;
+      }
       shape._pendingUpload = true;
 
       function release() {
+        if (self._uploading) delete self._uploading[uuid];
         var s = self._shapeByUuid(uuid);
         if (s) {
           s._pendingUpload = false;
@@ -14520,9 +15237,21 @@
         // a thumbnail to draw — has been persisted since it was placed; this
         // swaps in the real image for every viewer.
         self._emitChanged();
+        if (kept) Offline.fileDone(uuid);
       }
 
       function embed(why) {
+        if (kept) {
+          // Kept on this device: the preview stays, and the file waits for
+          // the next try. The full picture is still drawn here until then.
+          try { console.warn("[Etcher] image upload failed; kept on this device for later:", why); } catch (_) {}
+          if (self._uploading) delete self._uploading[uuid];
+          var s = self._shapeByUuid(uuid);
+          if (s) s._pendingUpload = false;
+          self._showToast("Photo kept on this device. It uploads when the connection is back.", { ms: 3500 });
+          Offline.retryFiles(self);
+          return;
+        }
         if (window.console && console.warn) {
           console.warn("[Etcher] image upload failed; embedding instead:", why);
         }
@@ -16651,6 +17380,8 @@
       // Every change worth persisting is also a moment the reachable
       // canvas may have grown or shrunk — before the host guard, because
       // pan bounds matter on hosts that persist nothing.
+      // A label gained or lost a reading: the strip's check marks follow.
+      if (this._readingsStrip && this._readingsOn()) this._syncReadingsStrip();
       this._syncPanBounds();
       if (!this.pushEventTo) return;
       var stripMode = this.handleKind === "strip";
@@ -19836,6 +20567,12 @@
 
     _enterTitleEditMode: function(shape) {
       if (!shape || !shape.titleGroup) return;
+      // A reading waiting to be placed: the click on a line's label is a
+      // click on the line (a dimension's label box spans most of it).
+      if (this._heldReading != null && this._measureOffered() && this._measureTargetable(shape)) {
+        this._dropHeldReadingOn(shape);
+        return;
+      }
       if (this.editingTitleShape === shape) return;
       this._exitEditMode();
       this._exitTitleEditMode();
@@ -23205,7 +23942,12 @@
       var uTop = shapeRect.top;
       var uRight = shapeRect.left + shapeRect.width;
       var uBottom = shapeRect.top + shapeRect.height;
-      [shape.titleGroup, shape._badgeEl].forEach(function(extra) {
+      // The turn knob too, while it is this shape's: it stands above the
+      // box, right where the tooltip opens, and under the tooltip it could
+      // not be grabbed.
+      var knob = this.rotateHandle && this._extraHandlesShape === shape
+        ? this.rotateHandle : null;
+      [shape.titleGroup, shape._badgeEl, knob].forEach(function(extra) {
         if (!extra || !extra.getBoundingClientRect) return;
         var r = extra.getBoundingClientRect();
         if (!r.width && !r.height) return;
@@ -30566,8 +31308,13 @@
       var patch = { title: newTitle };
       // A reading from the laser meter keeps its exact value beside the
       // label; a label typed by hand drops a value it no longer shows.
-      if (ed.measured != null) patch.measured_m = ed.measured;
-      else if (newTitle !== prevTitle && shape.metadata && shape.metadata.measured_m != null) patch.measured_m = undefined;
+      if (ed.measured != null) {
+        patch.measured_m = ed.measured;
+        patch.readings = ed.readings || undefined;
+      } else if (newTitle !== prevTitle && shape.metadata && shape.metadata.measured_m != null) {
+        patch.measured_m = undefined;
+        patch.readings = undefined;
+      }
       // A label typed onto a shape starts centered inside it. The floating-
       // above-with-a-leader default belongs to labels the HOST supplies —
       // those annotate something already on the canvas and shouldn't cover
@@ -31438,6 +32185,9 @@
         self._exitEditMode();
       };
       document.addEventListener("click", this._outsideClickHandler, true);
+      // A reading picked in the strip (or one the meter sent with nowhere
+      // to go) lands on the shape now selected.
+      if (this._heldReading != null) this._dropHeldReadingOn(shape);
     },
 
     _exitEditMode: function() {
@@ -31660,6 +32410,7 @@
     _renderExtraHandles: function(shape) {
       var self = this;
       this._removeExtraHandles();
+      this._extraHandlesShape = shape;
       // A hand-drawn stroke is turned (and scaled) by its selection frame.
       if (this._canRotate(shape) && !this._xfOwnsSingle(shape)) {
         var stem = svgEl("line", {});

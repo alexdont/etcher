@@ -27,6 +27,15 @@ const normalizeTitleAlign = (v) => v || null;
 let laserState = "on";
 // eslint-disable-next-line no-unused-vars
 const Laser = { state: () => laserState, supported: () => true, measure: () => Promise.resolve() };
+// eslint-disable-next-line no-unused-vars
+const READINGS_KEPT = Number(block("var READINGS_KEPT = ", ";").replace("var READINGS_KEPT = ", "").replace(";", ""));
+// The readings strip keeps its list in localStorage.
+const store = {};
+global.window = global.window || {};
+window.localStorage = {
+  getItem: (k) => (k in store ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); }
+};
 
 function lift(name) {
   const head = "    " + name + ": function(";
@@ -69,8 +78,15 @@ function layer(fmt = { unit: "mm" }) {
   ["_measureOffered", "_readMeasureFormat", "_formatMeasure", "_measureTargetable",
    "_setMeasureTarget", "_clearMeasureTarget", "_syncMeasureMark", "_applyMeasureTo",
    "_onLaserReading", "_setShapeLabel", "_activeMeasureFormat", "_measureLabel",
-   "_setMeasureUnit", "_measureUnitChoices"].forEach((n) => { self[n] = lift(n); });
-  self._measureFormat = self._readMeasureFormat(fmt ? JSON.stringify(fmt) : undefined);
+   "_setMeasureUnit", "_measureUnitChoices",
+   "_readingsOn", "_readingsKey", "_loadReadings", "_saveReadings", "_addReading", "_removeReading",
+   "_clearReadings", "_usedReadingIds", "_readingTargetNow", "_useReading", "_dropHeldReadingOn"
+  ].forEach((n) => { self[n] = lift(n); });
+  self._syncReadingsStrip = () => { self.stripSyncs = (self.stripSyncs || 0) + 1; };
+  // The strip is off in the checks before its own section, so labels carry
+  // no reading ids there.
+  if (fmt && !("history" in fmt)) fmt = Object.assign({ history: false }, fmt);
+  self._measureFormat = self._readMeasureFormat(fmt ? JSON.stringify(fmt) : JSON.stringify({ history: false }));
   return self;
 }
 
@@ -269,4 +285,85 @@ const reading = (metres) => ({ type: "measurement", metres, source: "device" });
   assert.strictEqual(l._setMeasureUnit("cm"), 0, "same unit, nothing to do");
 }
 
+// --- The readings strip --------------------------------------------------
+// Every reading goes into the strip's list, newest first, kept per drawing;
+// a label keeps the ids of the readings it came from, which is what puts a
+// check mark on them; a reading clicked in the strip goes onto the selected
+// (or pulsing) shape, else waits for a click on one.
+{
+  const l = layer({ unit: "m", history: true });
+  l._offlineKey = "demo:strip";
+  const a = shape("dimension"), b = shape("dimension");
+  l.shapes.push(a, b);
+
+  // Nothing waiting: held, and listed.
+  l._onLaserReading(reading(1.25));
+  l._onLaserReading(reading(2.5));
+  const list = l._loadReadings();
+  assert.deepStrictEqual(list.map((r) => r.m), [2.5, 1.25], "newest first");
+  assert.ok(JSON.parse(store["etcher:readings:demo:strip"]).length === 2, "kept in localStorage per drawing");
+  assert.strictEqual(l._heldReadingId, list[0].id, "the held reading knows its entry");
+
+  // A selected line takes a clicked reading; its label remembers which.
+  l._heldReading = null; l._heldReadingId = null;
+  l.editingShape = a;
+  l._useReading(list[1].id);
+  assert.strictEqual(a.metadata.title, "1.250 m");
+  assert.deepStrictEqual(a.metadata.readings, [list[1].id]);
+  assert.deepStrictEqual(Object.keys(l._usedReadingIds()), [list[1].id], "checked");
+
+  // Nothing selected: the click picks it, a second click puts it back, and
+  // the next shape selected takes it. The same reading can go on two lines.
+  l.editingShape = null;
+  l._useReading(list[1].id);
+  assert.strictEqual(l._heldReadingPicked, true);
+  l._useReading(list[1].id);
+  assert.strictEqual(l._heldReading, null, "clicked again: put back");
+  l._useReading(list[1].id);
+  l._dropHeldReadingOn(b);
+  assert.strictEqual(b.metadata.title, "1.250 m", "a reading can go on a second line");
+  assert.strictEqual(l._heldReading, null);
+  assert.strictEqual(l._heldReadingPicked, false);
+
+  // A label typed over by other means drops the ids: the check goes with it.
+  l._setShapeLabel(a, "1.3 m");
+  assert.strictEqual(a.metadata.readings, undefined);
+  l._setShapeLabel(b, "x");
+  assert.deepStrictEqual(l._usedReadingIds(), {}, "no label uses it now");
+
+  // A reading the meter sends while a line is pulsing goes there, listed
+  // and checked at once.
+  l._setMeasureTarget(a);
+  l._onLaserReading(reading(0.84));
+  assert.strictEqual(a.metadata.title, "0.840 m");
+  assert.deepStrictEqual(a.metadata.readings, [l._loadReadings()[0].id]);
+
+  // A rectangle's label keeps both readings' ids.
+  const r = shape("rectangle");
+  l.shapes.push(r);
+  l._setMeasureTarget(r);
+  l._onLaserReading(reading(0.6));
+  l._onLaserReading(reading(0.9));
+  const [h, w] = l._loadReadings();
+  assert.deepStrictEqual(r.metadata.readings, [w.id, h.id]);
+
+  // Removing an entry: gone from the list; a picked one stops waiting.
+  l._useReading(w.id);
+  assert.strictEqual(l._heldReadingPicked, true, "nothing selected: picked");
+  l._removeReading(w.id);
+  assert.ok(!l._loadReadings().some((x) => x.id === w.id), "removed from the list");
+  assert.strictEqual(l._heldReading, null, "and no longer waiting");
+  l._clearReadings();
+  assert.deepStrictEqual(JSON.parse(store["etcher:readings:demo:strip"]), []);
+  // Labels stay when the list is cleared.
+  assert.strictEqual(r.metadata.title, "0.600 × 0.900 m");
+}
+
+// --- measure: %{history: false} turns the strip off ------------------------
+{
+  const l = layer({ unit: "m", history: false });
+  l._onLaserReading(reading(1));
+  assert.deepStrictEqual(l._loadReadings(), []);
+  assert.strictEqual(l._heldReadingId, null);
+}
 console.log("laser_measure_test: ok");

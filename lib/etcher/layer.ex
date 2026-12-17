@@ -195,6 +195,18 @@ defmodule Etcher.Layer do
   with the exact value in `metadata.measured_m`. A rectangle takes two
   readings (width × height), a circle gets `Ø`. `:measure` sets the format.
 
+  Every reading also goes into a strip along the bottom of the canvas,
+  newest on the right next to "Show all" for the full list (time taken, remove one,
+  clear). A reading in the strip goes onto a line or shape three ways:
+  select the shape and click the reading; click the reading and then the
+  shape; or drag the reading onto the shape. One reading can go on several
+  shapes. A reading some label uses shows a check mark: the label keeps the
+  ids of the readings it came from in `metadata.readings`, so the mark goes
+  when the label is typed over or the shape deleted. The list belongs to the
+  device the meter is paired with: it is kept in `localStorage`, per drawing
+  (the `offline` key, else the page path and canvas id), up to 200 readings.
+  `measure={%{history: false}}` turns the strip off.
+
   Needs Chrome or Edge on an `https://` page; elsewhere the button explains
   that it is unavailable and typed labels work as always. Inside an iframe,
   the frame needs `allow="bluetooth"`. Every reading is also dispatched as a
@@ -394,6 +406,7 @@ defmodule Etcher.Layer do
     places (defaults: m 3, cm 1, mm 0, in/ft 2); `suffix: false` writes the
     bare number (`1.677` instead of `1.677 m`). Users switch m | cm | mm in
     the tool's strip; their pick is saved with their preferences and wins.
+    `history: false` turns off the readings strip (see "Laser measure").
     """
   )
 

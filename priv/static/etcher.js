@@ -3711,6 +3711,18 @@
   // from the `[⋯]` grid. A square is the thing people reach for first.
   var DEFAULT_PINNED_TOOL = "rectangle";
 
+  // The mode a `mode_memory` group was last left in, for this tab.
+  var MODE_MEMORY_PREFIX = "etcher:mode:";
+  function modeRemembered(name) {
+    try { return window.sessionStorage.getItem(MODE_MEMORY_PREFIX + name) === "annotate"; } catch (_) { return false; }
+  }
+  function rememberMode(name, on) {
+    try {
+      if (on) window.sessionStorage.setItem(MODE_MEMORY_PREFIX + name, "annotate");
+      else window.sessionStorage.removeItem(MODE_MEMORY_PREFIX + name);
+    } catch (_) {}
+  }
+
   // Etcher's own UI. A pointer event landing on any of it must not reach the
   // canvas handlers, which would clear the selection the controls act on.
   // Kept as one constant because it is only ever wrong by omission.
@@ -4811,6 +4823,9 @@
       // Offline: see the `Offline` block. Standalone = started by
       // `Offline.boot` with no LiveView behind it.
       self._offlineKey = self.el.dataset.offlineKey || null;
+      // `mode_memory`: layers sharing the name open in the mode the last one
+      // was left in, for this tab (a viewer's next/previous picture).
+      self._modeMemory = self.el.dataset.modeMemory || null;
       self._standalone = !!self.el.__etcherStandalone;
 
       // Image tool + paste behavior.
@@ -4856,6 +4871,9 @@
         self._whenCanvasReady(function() {
           self._init();
           self._ready = true;
+          if (self._modeMemory && modeRemembered(self._modeMemory) && !self.annotationMode) {
+            self._setAnnotationMode(true);
+          }
           if (self._offlineKey) Offline.attach(self);
         });
       });
@@ -5599,6 +5617,9 @@
         this._unsubImageVisibility = null;
       }
       if (this.frescoId) delete layerRegistry[this.frescoId];
+      // Going away is not leaving Annotate: the next layer of the group
+      // opens the way this one was.
+      this._modeMemory = null;
       this._setAnnotationMode(false);
     },
 
@@ -17755,6 +17776,7 @@
       // both and wrote a plain `default` over the toolbar arrow.
 
       if (self._measureOffered()) self._syncMeasureChip();
+      if (self._modeMemory) rememberMode(self._modeMemory, on);
       self._dispatch("etcher:mode-changed", { annotationMode: on });
     },
 

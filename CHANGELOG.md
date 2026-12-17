@@ -21,6 +21,12 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   with no LiveView and no reload, merged three ways with the server's
   current shapes; edits made while it runs stay unsent.
   **`Etcher.offline.dirtyKeys()`** lists the drawings with unsent changes.
+- **`<Etcher.layer mode_memory="name">`**: layers sharing the name open in
+  the mode the last one was left in, for the browser tab — a viewer's
+  next/previous picture stays in Annotate. Kept in `sessionStorage` under
+  `etcher:mode:<name>` (`"annotate"`), which a host may read before Etcher
+  has loaded. A layer going away does not count as leaving Annotate; a new
+  tab opens in View.
 - **A strip of the laser meter's readings** along the bottom of the canvas,
   the way Bosch's own app keeps them: every reading, the newest on the right
   beside "Show all", so a

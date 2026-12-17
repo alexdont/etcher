@@ -664,6 +664,20 @@ defmodule Etcher.Layer do
     """
   )
 
+  attr(:mode_memory, :string,
+    default: nil,
+    doc: """
+    A name shared by layers that should open in the mode the last one was
+    left in: a viewer that shows one picture at a time gives every
+    picture's layer the same name, so moving to the next picture stays in
+    Annotate. Remembered for the browser tab only: `sessionStorage` key
+    `etcher:mode:<name>` holds `"annotate"` while the last layer was left
+    in Annotate (a host may read it, e.g. to open its editor before Etcher
+    has loaded). A new tab opens in View. `nil` (the default) remembers
+    nothing.
+    """
+  )
+
   attr(:rest, :global)
 
   @doc """
@@ -713,6 +727,7 @@ defmodule Etcher.Layer do
       data-connectors={connectors_data(@connectors)}
       data-snap={@snap == true && "true"}
       data-loupe={@loupe == false && "false"}
+      data-mode-memory={@mode_memory}
       data-offline-key={@offline}
       data-offline-sw={@offline && @offline_sw}
       data-offline-protect={@offline && @offline_protect}

@@ -8,6 +8,11 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **`Etcher.offline.seed(key, shapes)`**: a host that downloads drawings for
+  offline use (a media folder made available offline) stores the server's
+  shapes under the layer's offline key, so the drawing opens offline with
+  them. Never over changes this device has not sent, nor under a layer open
+  on the key; resolves `true` when stored.
 - **A strip of the laser meter's readings** along the bottom of the canvas,
   the way Bosch's own app keeps them: every reading, the newest on the right
   beside "Show all", so a

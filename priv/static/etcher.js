@@ -1136,6 +1136,28 @@
       });
     }
 
+    // A host that downloads a drawing for offline use (a folder made
+    // available offline) puts the server's shapes here, so the layer opened
+    // offline later starts from them. Never over changes this device has not
+    // sent (they stay, and merge with the server's at the next online load),
+    // nor under a layer that is open on the key. Resolves true when stored.
+    function seed(key, list) {
+      if (!key || !idbAvailable()) return Promise.resolve(false);
+      var server = norm(list);
+      var st = state(key);
+      if (st.attached) return Promise.resolve(false);
+      var stored = false;
+      return queue(key, function() {
+        return get("docs", key).then(function(doc) {
+          if ((doc && doc.dirty) || st.attached) return;
+          return put("docs", {
+            key: key, base: server, local: server, dirty: false,
+            seq: (doc && doc.seq) || 0, mode: !!(doc && doc.mode)
+          }).then(function() { stored = true; });
+        });
+      }).then(function() { return stored; });
+    }
+
     // Whether the server stored a save: every target answered, and none with
     // `saved: false` — how a host says it could not store the list (boards
     // does on a failed write). `results` is pushEventTo's settled promises.
@@ -1494,7 +1516,7 @@
       merge: merge, norm: norm, canon: canon, changes: changes, acknowledged: acknowledged,
       canQueue: canQueue, queueFile: queueFile, fileDone: fileDone, drainFiles: drainFiles, queuedFor: queuedFor,
       retryFiles: retryLater,
-      pending: pending, forget: forget, beforeLogout: beforeLogout,
+      pending: pending, forget: forget, beforeLogout: beforeLogout, seed: seed,
       attach: attach, emitted: emitted, reconnected: reconnected, boot: boot, modeChanged: modeChanged,
       _shellHtml: shellHtml
     };

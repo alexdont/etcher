@@ -1158,6 +1158,109 @@
       }).then(function() { return stored; });
     }
 
+    // ---- a host's own offline page ------------------------------------
+    //
+    // A host that shows drawings itself with no server behind the page (core's
+    // offline field view: a folder downloaded for use with no connection)
+    // inserts the markup a drawing needs (a Fresco canvas, its Etcher layer, a
+    // Tessera layer) and has it started here, the way `standalone` starts a
+    // saved copy: this device's shapes in place of the markup's, the hooks
+    // started by hand, edits kept in `docs`. `annotate: true` opens it in
+    // drawing mode (remembered as the doc's mode, which the layer reads).
+    function mount(root, opts) {
+      opts = opts || {};
+      if (!root) return Promise.resolve([]);
+      var found = [root].concat(Array.prototype.slice.call(root.querySelectorAll("[phx-hook], [data-offline-hook]")));
+      var hooks = [];
+      found.forEach(function(el) {
+        var name = el.getAttribute("phx-hook") || el.getAttribute("data-offline-hook");
+        if (!name || !ourHook(name)) return;
+        // Out of LiveView's reach: nothing of a page's own would mount these.
+        el.removeAttribute("phx-hook");
+        el.setAttribute("data-offline-hook", name);
+        hooks.push({ el: el, name: name });
+      });
+      var layers = hooks.filter(function(h) { return h.name === "EtcherLayer"; });
+      return Promise.all(layers.map(function(h) {
+        var key = h.el.getAttribute("data-offline-key");
+        var fid = h.el.getAttribute("data-fresco-id");
+        var fresco = fid && (root.querySelector("#" + cssEscape(fid)) || document.getElementById(fid));
+        if (!key || !idbAvailable()) return null;
+        return queue(key, function() {
+          return get("docs", key).then(function(doc) {
+            if (doc) putShapes(fresco, doc);
+            if (doc && opts.annotate && !doc.mode) return put("docs", Object.assign({}, doc, { mode: true }));
+          });
+        });
+      })).then(function() {
+        mountAll(hooks);
+        return hooks.map(function(h) { return h.el; });
+      });
+    }
+
+    // The hooks `mount` started under `root`, stopped: the drawing first.
+    function unmount(root) {
+      if (!root) return;
+      var els = [root].concat(Array.prototype.slice.call(root.querySelectorAll("[data-offline-hook]")));
+      els.sort(function(x, y) {
+        return hookRank(y.getAttribute("data-offline-hook") || "") - hookRank(x.getAttribute("data-offline-hook") || "");
+      }).forEach(function(el) {
+        var hook = el.__etcherHook;
+        if (!hook) return;
+        try { if (typeof hook.destroyed === "function") hook.destroyed(); } catch (err) { try { console.warn("[Etcher offline]", err); } catch (_) {} }
+        el.__etcherHook = null;
+      });
+    }
+
+    // Keys whose changes this device has not sent.
+    function dirtyKeys() {
+      return exists().then(function(yes) {
+        if (!yes) return [];
+        return getAll("docs").then(function(list) {
+          return list.filter(function(d) { return d && d.dirty; }).map(function(d) { return d.key; });
+        });
+      }).catch(function() { return []; });
+    }
+
+    // Sends one key's changes with no LiveView: `io.fetch()` resolves the
+    // server's shapes now, `io.save(list)` stores a list (resolving `false`
+    // when it could not). Merged three ways, shape by shape, as the online
+    // load does, so changes made elsewhere meanwhile stay. Edits made while
+    // it ran stay unsent. Resolves { key, sent, failed }.
+    function sync(key, io) {
+      if (!key || !io || typeof io.fetch !== "function" || typeof io.save !== "function") {
+        return Promise.resolve({ key: key, sent: 0, failed: true });
+      }
+      var out = { key: key, sent: 0, failed: false };
+      return queue(key, function() {
+        return get("docs", key).then(function(doc) {
+          if (!doc || !doc.dirty) return;
+          return Promise.resolve(io.fetch()).then(function(server) {
+            server = norm(server);
+            var merged = merge(doc.base, doc.local, server, io.protect || null);
+            var n = changes(merged, server);
+            return Promise.resolve(n > 0 ? io.save(merged) : true).then(function(ok) {
+              if (ok === false) { out.failed = true; return; }
+              out.sent = n;
+              return get("docs", key).then(function(now) {
+                now = now || doc;
+                var moved = (now.seq || 0) !== (doc.seq || 0);
+                var next = {
+                  key: key, base: merged, local: moved ? now.local : merged, dirty: moved,
+                  seq: now.seq || 0, mode: !!now.mode
+                };
+                if (states[key] && states[key].doc) states[key].doc = next;
+                return put("docs", next);
+              });
+            });
+          });
+        }).catch(function(err) {
+          out.failed = true;
+          try { console.warn("[Etcher offline]", err); } catch (_) {}
+        });
+      }).then(function() { return out; });
+    }
+
     // Whether the server stored a save: every target answered, and none with
     // `saved: false` — how a host says it could not store the list (boards
     // does on a failed write). `results` is pushEventTo's settled promises.
@@ -1517,6 +1620,7 @@
       canQueue: canQueue, queueFile: queueFile, fileDone: fileDone, drainFiles: drainFiles, queuedFor: queuedFor,
       retryFiles: retryLater,
       pending: pending, forget: forget, beforeLogout: beforeLogout, seed: seed,
+      mount: mount, unmount: unmount, dirtyKeys: dirtyKeys, sync: sync,
       attach: attach, emitted: emitted, reconnected: reconnected, boot: boot, modeChanged: modeChanged,
       _shellHtml: shellHtml
     };

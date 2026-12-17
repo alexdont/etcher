@@ -13,6 +13,14 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   shapes under the layer's offline key, so the drawing opens offline with
   them. Never over changes this device has not sent, nor under a layer open
   on the key; resolves `true` when stored.
+- **`Etcher.offline.mount(root, {annotate})` / `unmount(root)`**: a host
+  that draws with no server behind the page (core's offline field view)
+  inserts a drawing's markup and starts it with this device's shapes, in
+  Annotate when asked; `unmount` stops it before the next one.
+  **`Etcher.offline.sync(key, {fetch, save})`** sends one drawing's changes
+  with no LiveView and no reload, merged three ways with the server's
+  current shapes; edits made while it runs stay unsent.
+  **`Etcher.offline.dirtyKeys()`** lists the drawings with unsent changes.
 - **A strip of the laser meter's readings** along the bottom of the canvas,
   the way Bosch's own app keeps them: every reading, the newest on the right
   beside "Show all", so a

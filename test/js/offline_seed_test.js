@@ -114,5 +114,49 @@ function writeDoc(O, doc) {
 
   // No key: nothing.
   assert.strictEqual(await O.seed("", shapes), false);
+  // sync: changes sent with no LiveView, merged with the server's own.
+  O = load({});
+  const mine = { uuid: "m", kind: "rect", geometry: { x: 2 } };
+  const theirs = { uuid: "t", kind: "line", geometry: { x: 9 } };
+  await writeDoc(O, { key: "file:3", base: [shapes[0]].map((x) => ({ uuid: x.uuid, kind: x.kind, geometry: x.geometry })), local: [{ uuid: "a", kind: "rect", geometry: { x: 1 } }, mine], dirty: true, seq: 4, mode: true });
+  await writeDoc(O, { key: "file:4", base: [], local: [], dirty: false, seq: 0 });
+  assert.deepStrictEqual(await O.dirtyKeys(), ["file:3"]);
+  let saved = null;
+  let r = await O.sync("file:3", {
+    fetch: () => [{ uuid: "a", kind: "rect", geometry: { x: 1 } }, theirs],
+    save: (list) => { saved = list; return true; },
+  });
+  assert.strictEqual(r.sent, 1);
+  assert.strictEqual(r.failed, false);
+  assert.deepStrictEqual(saved.map((x) => x.uuid).sort(), ["a", "m", "t"], "mine added, theirs kept");
+  doc = await readDoc(O, "file:3");
+  assert.strictEqual(doc.dirty, false);
+  assert.deepStrictEqual(doc.base.map((x) => x.uuid).sort(), ["a", "m", "t"]);
+  assert.strictEqual(doc.mode, true);
+  assert.deepStrictEqual(await O.dirtyKeys(), []);
+
+  // A save the server refused: still unsent.
+  await writeDoc(O, { key: "file:5", base: [], local: [mine], dirty: true, seq: 1 });
+  r = await O.sync("file:5", { fetch: () => [], save: () => false });
+  assert.strictEqual(r.failed, true);
+  assert.strictEqual((await readDoc(O, "file:5")).dirty, true);
+
+  // A deletion made on the device reaches the server.
+  await writeDoc(O, { key: "file:6", base: [theirs], local: [], dirty: true, seq: 1 });
+  r = await O.sync("file:6", { fetch: () => [theirs], save: (list) => { saved = list; return true; } });
+  assert.deepStrictEqual(saved, []);
+
+  // Nothing unsent: nothing asked.
+  let asked = false;
+  r = await O.sync("file:4", { fetch: () => { asked = true; return []; }, save: () => true });
+  assert.strictEqual(asked, false);
+  assert.strictEqual(r.sent, 0);
+
+  // A failing fetch: kept, reported.
+  await writeDoc(O, { key: "file:7", base: [], local: [mine], dirty: true, seq: 1 });
+  r = await O.sync("file:7", { fetch: () => Promise.reject(new Error("offline")), save: () => true });
+  assert.strictEqual(r.failed, true);
+  assert.strictEqual((await readDoc(O, "file:7")).dirty, true);
+
   console.log("offline_seed_test: ok");
 })().catch((e) => { console.error(e); process.exit(1); });

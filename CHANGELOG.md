@@ -64,6 +64,12 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A reading tapped in the strip goes on the line just drawn.** Drawing a
+  line opens its label editor, and pressing a reading closed that editor
+  (and the line's selection) before the click arrived, so the reading was
+  only picked, waiting for a second tap on the line. The editor now tells
+  the strip which line it was typing on, and that line takes the reading.
+
 - **Photos keep their full resolution through a lost connection.** In offline
   mode (`offline` set), a photo's original file is now kept on the device
   (IndexedDB, a new `files` store) from the moment it is added, and uploaded

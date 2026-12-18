@@ -80,7 +80,8 @@ function layer(fmt = { unit: "mm" }) {
    "_onLaserReading", "_setShapeLabel", "_activeMeasureFormat", "_measureLabel",
    "_setMeasureUnit", "_measureUnitChoices",
    "_readingsOn", "_readingsKey", "_loadReadings", "_saveReadings", "_addReading", "_removeReading",
-   "_clearReadings", "_usedReadingIds", "_readingTargetNow", "_useReading", "_dropHeldReadingOn"
+   "_clearReadings", "_usedReadingIds", "_readingTargetNow", "_useReading", "_dropHeldReadingOn",
+   "_notePressTarget"
   ].forEach((n) => { self[n] = lift(n); });
   self._syncReadingsStrip = () => { self.stripSyncs = (self.stripSyncs || 0) + 1; };
   // The strip is off in the checks before its own section, so labels carry
@@ -324,6 +325,31 @@ const reading = (metres) => ({ type: "measurement", metres, source: "device" });
   assert.strictEqual(b.metadata.title, "1.250 m", "a reading can go on a second line");
   assert.strictEqual(l._heldReading, null);
   assert.strictEqual(l._heldReadingPicked, false);
+
+  // A line just drawn, its label editor open: the press on the reading
+  // closes the editor (and with it what was being typed on) before the
+  // click arrives. The editor said which line, and that line takes it.
+  {
+    const fresh = shape("dimension");
+    l.shapes.push(fresh);
+    l.editingShape = null;
+    l._heldReading = null; l._heldReadingId = null; l._heldReadingPicked = false;
+    l._readingPressTarget = fresh; l._readingPressAt = Date.now(); // the editor's outside-press handler
+    l._notePressTarget();                                           // the chip's own pointerdown
+    l._useReading(list[0].id);
+    assert.strictEqual(fresh.metadata.title, "2.500 m", "the line just drawn takes the reading");
+    assert.strictEqual(l._heldReadingPicked, false, "not picked instead");
+    // A press long gone (it became a drag, or never let go) is not used.
+    const other = shape("dimension");
+    l.shapes.push(other);
+    l._readingPressTarget = other; l._readingPressAt = Date.now() - 5000;
+    l._useReading(list[0].id);
+    assert.strictEqual(other.metadata, null, "a stale press puts nothing anywhere");
+    assert.strictEqual(l._heldReadingPicked, true);
+    l._useReading(list[0].id);
+    l.shapes.splice(l.shapes.indexOf(fresh), 1);
+    l.shapes.splice(l.shapes.indexOf(other), 1);
+  }
 
   // A label typed over by other means drops the ids: the check goes with it.
   l._setShapeLabel(a, "1.3 m");

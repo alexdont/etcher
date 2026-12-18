@@ -14960,6 +14960,14 @@
       return this._measureTargetable(sel) ? sel : null;
     },
 
+    // At the press on a reading: what it would go on now. The press may
+    // have closed the label editor of a line just drawn, which said so first.
+    _notePressTarget: function() {
+      var now = this._readingTargetNow();
+      if (now || Date.now() - (this._readingPressAt || 0) > 500) this._readingPressTarget = now;
+      this._readingPressAt = Date.now();
+    },
+
     // A reading clicked in the strip or the list.
     _useReading: function(id) {
       var r = null;
@@ -14967,6 +14975,14 @@
       if (!r) return;
       laserOwner = this;
       var target = this._readingTargetNow();
+      // What it was when the chip was pressed: a line just drawn has its
+      // label editor open, and the press closes it (and its selection)
+      // before this click arrives.
+      // Only the press of this very click (a press that became a drag, or
+      // never let go, is forgotten).
+      var pressed = Date.now() - (this._readingPressAt || 0) < 2000 ? this._readingPressTarget : null;
+      this._readingPressTarget = null;
+      if (!target && pressed && this.shapes.indexOf(pressed) !== -1 && this._measureTargetable(pressed)) target = pressed;
       if (target) {
         this._heldReadingPicked = false;
         this._applyMeasureTo(target, r.m, r.id);
@@ -15086,7 +15102,10 @@
         " (" + self._readingTime(r.at) + ")";
       b.setAttribute("aria-label", self._formatMeasure(r.m) + (used[r.id] ? ", in use" : ""));
       b.setAttribute("aria-pressed", picked ? "true" : "false");
-      b.addEventListener("pointerdown", function(e) { self._readingPointerDown(e, r, b); });
+      b.addEventListener("pointerdown", function(e) {
+        self._notePressTarget();
+        self._readingPointerDown(e, r, b);
+      });
       b.addEventListener("click", function(e) {
         e.preventDefault();
         e.stopPropagation();
@@ -15139,6 +15158,7 @@
         if (ghost && ghost.parentNode) ghost.parentNode.removeChild(ghost);
         var target = over;
         light(null);
+        if (ghost) self._readingPressTarget = null;
         if (ghost && target) {
           laserOwner = self;
           self._heldReadingPicked = false;
@@ -15230,6 +15250,7 @@
         mark.textContent = used[r.id] ? "✓" : "";
         use.appendChild(mark);
         use.title = "Put on the selected line, or pick it and click a line";
+        use.addEventListener("pointerdown", function() { self._notePressTarget(); });
         use.addEventListener("click", function(e) {
           e.preventDefault();
           e.stopPropagation();
@@ -31316,6 +31337,14 @@
       // do whatever it was for (deselect, draw, pick another shape).
       self._textEditOutsideDown = function(e) {
         if (!self._textEditor || self._textEditor.input !== input) return;
+        // A reading pressed in the strip or the list while the label of a
+        // line just drawn is being typed: the reading goes on that line.
+        // This press ends the editor before the chip hears it.
+        if (e.target && e.target.closest && e.target.closest(".etcher-reading, .etcher-readings-list-use") &&
+            self._measureTargetable(shape)) {
+          self._readingPressTarget = shape;
+          self._readingPressAt = Date.now();
+        }
         // The dashed outline of point text being typed into is a grip: a
         // press on it moves the text, and the caret comes back after. Ahead
         // of the editor check, since the editor covers the box's inside.

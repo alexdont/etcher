@@ -6,6 +6,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.33.0] — 2026-12-19
+
 ### Added
 
 - **`Etcher.offline.seed(key, shapes)`**: a host that downloads drawings for

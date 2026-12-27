@@ -6,6 +6,12 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Elixir's built-in `JSON` instead of Jason.** The layer encodes its tool, colour, line, measure and panel
+  settings with `JSON` (Elixir 1.18+, already this package's floor), and `jason` is no
+  longer a dependency.
+
 ## [0.33.0] — 2026-12-19
 
 ### Added

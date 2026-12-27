@@ -688,7 +688,7 @@ defmodule Etcher.Layer do
   shapes) is created by the hook on top of the Fresco canvas.
   """
   def layer(assigns) do
-    tools_json = Jason.encode!(Enum.map(assigns.tools, &Atom.to_string/1))
+    tools_json = JSON.encode!(Enum.map(assigns.tools, &Atom.to_string/1))
 
     layer_id =
       case assigns.id do
@@ -696,15 +696,15 @@ defmodule Etcher.Layer do
         id -> id
       end
 
-    colors_json = if assigns[:colors], do: Jason.encode!(assigns.colors), else: nil
+    colors_json = if assigns[:colors], do: JSON.encode!(assigns.colors), else: nil
 
     line_params_json =
-      if assigns[:line_params], do: Jason.encode!(assigns.line_params), else: nil
+      if assigns[:line_params], do: JSON.encode!(assigns.line_params), else: nil
 
-    measure_json = if assigns[:measure], do: Jason.encode!(assigns.measure), else: nil
+    measure_json = if assigns[:measure], do: JSON.encode!(assigns.measure), else: nil
 
     panel_offset_json =
-      if assigns[:panel_offset], do: Jason.encode!(assigns.panel_offset), else: nil
+      if assigns[:panel_offset], do: JSON.encode!(assigns.panel_offset), else: nil
 
     assigns =
       assigns

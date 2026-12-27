@@ -36,7 +36,6 @@ defmodule Etcher.MixProject do
        "~> 0.5.9 or ~> 0.6.0 or ~> 0.7.0 or ~> 0.8.0 or ~> 0.9.0 or ~> 0.10.0 or ~> 0.11.0 or ~> 0.12.0 or ~> 0.13.0 or ~> 0.14.0 or ~> 0.15.0 or ~> 0.16.0 or >= 0.17.0 and < 1.0.0"},
       {:phoenix_live_view, "~> 1.1"},
       {:phoenix_html, "~> 4.0"},
-      {:jason, "~> 1.4"},
       {:ex_doc, "~> 0.39", only: :dev, runtime: false}
     ]
   end
